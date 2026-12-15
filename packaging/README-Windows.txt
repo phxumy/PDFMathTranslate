@@ -59,7 +59,7 @@ An account with tighter rate limits may work better with lower concurrency.
 
 WHAT IS INCLUDED
 - The Windows desktop shell and command-line/browser launchers.
-- Official stable Codex CLI 0.171.0, Node.js 24.19.0, and locked browser bridge packages.
+- Official stable Codex CLI 0.177.4, Node.js 24.19.0, and locked browser bridge packages.
 - Python and pinned dependencies, plus offline layout/OCR/font assets.
 - Source references and third-party license notices.
 No account, allowance, API key, credentials, or personal documents are bundled.

@@ -1,3 +1,11 @@
+## v1.9.11-codex.7.8 — 更新内置 Codex CLI
+
+- Windows x64 安装包将内置 Codex CLI 从 0.171.0 升级至 [OpenAI 官方稳定版 0.177.4](https://github.com/openai/codex/releases/tag/rust-v0.177.4)。打包时按官方 SHA-256 校验完整的 Windows 发行包。
+- 保持 `CODEX_BIN` 为默认值 `codex` 即可使用新版。已指定外部 CLI 路径的用户仍会使用该路径。升级保留软件独立登录、设置、翻译历史和缓存。
+- 从上个公开版 `.7.6` 升级还会获得 `.7.7` 的修复，包括扫描页延迟排版崩溃、公式和参考文献识别、Precise 链接恢复等。使用 Codex 默认提示词译为中文时，Precise 会用 Fast 复核检测到明显叠印等问题的页面，可能产生额外翻译请求。
+
+下载并运行 `PDFMathTranslate-Codex-Setup-win64.exe`，或在桌面版“关于与更新”中检查更新。可用同页的 `SHA256SUMS.txt` 核对安装包。
+
 ## v1.9.11-codex.7.7 — 科研文献翻译和整篇回归检查
 
 - 修复按页延迟排版读取已释放的扫描图像导致进程异常退出的问题。只为识别到的扫描页保存必要的像素，页面完成后释放。

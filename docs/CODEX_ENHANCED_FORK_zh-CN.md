@@ -33,13 +33,13 @@ Windows 独立窗口的安装和打包方式请参阅[桌面工作台说明](./D
 
 Windows 10/11 x64 用户可以直接下载带离线版面资源的桌面包，无需安装 Python：
 
-1. 从[本项目最新 Release](https://github.com/phxumy/PDFMathTranslate/releases/latest)下载 `PDFMathTranslate-Codex-win64-with-assets.zip`。
-2. 完整解压；使用 Codex 前双击 `Login-Codex.cmd`，在浏览器中完成官方登录。
-3. 双击 `PDFMathTranslate-Codex.exe`。
+1. 从[本项目最新 Release](https://github.com/phxumy/PDFMathTranslate/releases/latest)下载 `PDFMathTranslate-Codex-Setup-win64.exe`。
+2. 运行安装程序，从开始菜单打开 PDFMathTranslate Codex。
+3. 首次使用内置 Codex 时，在软件中点击“登录 / 切换账号”，按提示完成登录。
 
 详细步骤、SHA-256 校验和故障排查参阅[桌面工作台说明](./DESKTOP_APP_zh-CN.md)。
 
-`.6` 发布包包含经过固定哈希校验的官方稳定版 Codex CLI 0.163.0，但不包含账号、套餐额度、
+`.7.8` 发布包包含经过哈希校验的官方稳定版 Codex CLI 0.177.4，不包含账号、套餐额度、
 Codex 登录凭据、用户论文、API Key 或翻译缓存。登录和账户规则以
 [OpenAI 官方 Codex CLI 说明](https://developers.openai.com/codex/cli)为准。
 
@@ -72,7 +72,7 @@ pdf2zh -i
 
 - `CODEX_MODEL` 使用精确 ID，例如 `gpt-6-luna`、`gpt-6.1-terra`、`gpt-6.1-sol`、`gpt-6-sol` 或 `gpt-6-astra`，程序将它原样传给 CLI。留空则不传 `--model`，具体自动选择由所选 CLI 决定。
 - GPT-6 Luna 支持 `max`。当前翻译后端允许 `none`、`low`、`medium`、`high`、`xhigh`、`max`；从 `.5` 起，推理强度留空使用 `low`，不是旧文档写的 `none`。模型自身的支持范围仍需核对。
-- `.6` 内置官方稳定版 CLI `0.163.0`，`CODEX_BIN=codex` 或留空会优先选择它。旧 `.5.3` 包内仍为 `0.145.0`，可覆盖升级；若使用其他 CLI，填写完整路径并核对 `--version`。
+- `.7.8` 内置官方稳定版 CLI `0.177.4`，`CODEX_BIN=codex` 或留空会优先选择它。若使用其他 CLI，填写完整路径并核对 `--version`。
 - 同机对照中，旧 CLI 拒绝 `gpt-6-luna` / `max`，官方稳定版 `0.163.0` 使用相同账号和参数成功返回短文本译文。这不等于模型 ID 无效，也不等于所有账号已开放。请按完整说明核验当前 CLI 与登录权限。
 - `CODEX_PROFILE` 一般留空；`CODEX_TIMEOUT` 默认 120 秒。`RetryError` 是外层重试提示，应读取内部错误；延长超时不能修复 HTTP 400 的模型拒绝。
 

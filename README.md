@@ -58,6 +58,10 @@ Quick start:
 3. Upload a PDF, choose languages and pages, then click **Translate**.
 4. Under **关于与更新**, use **检查更新** and **下载并安装更新** for future releases. Your account, settings and translation cache are retained.
 
+### New in v1.9.11-codex.7.8
+
+The Windows installer upgrades the bundled Codex CLI from 0.171.0 to [0.177.4](https://github.com/openai/codex/releases/tag/rust-v0.177.4). Keep `CODEX_BIN` set to `codex` to use it. A custom executable path still takes precedence. The update also includes the .7.7 fixes below.
+
 ### New in v1.9.11-codex.7.7
 
 The desktop translator now recognizes additional author lists, metadata, formulas, table cells and code listings. Scans retain their page pixels through deferred rendering. Precise restores links when the translated text can be matched to the source. With Codex's default prompt and Chinese output, it can retry a page with Fast when it detects overlapping text, merged author markers or collapsed references. The progress log identifies the pages being checked. Both engines use the selected account, model and speed.
@@ -117,7 +121,7 @@ The Windows installer bundles Codex CLI 0.171.0. The standard PDF engine adds bo
 - Remaining time uses a rolling range from actually completed pages, excludes the first cold-start sample and waits for sufficient observations. Font processing and final PDF writing are shown as a separate stage.
 - A Windows EXE installer and explicit in-app GitHub updates, with size and SHA-256 verification before installation. Translation must finish or be cancelled before updating.
 
-The release includes the official stable **Codex CLI 0.171.0 program** so a separate
+The release includes the official stable **Codex CLI 0.177.4** so a separate
 Python or Codex installation is unnecessary. It does **not** include an account,
 subscription, free quota, login credentials, API keys, user PDFs, or translation
 caches. The desktop interface is bound to `127.0.0.1`, but text is sent to the
