@@ -38,6 +38,268 @@ def _byline_classification_text(text: str) -> str:
     )
 
 
+def is_marked_byline(text: str) -> bool:
+    """Identify a complete marked name list, never just a title-case phrase."""
+    if len(text) > 4000:
+        return False
+    normalized = _byline_classification_text(text)
+    # Publisher badges may be unencoded private-use glyphs between an
+    # affiliation number and "and". Classify a copy and keep the source art.
+    normalized = re.sub(r"[\ue000-\uf8ff]", " ", normalized)
+    normalized = re.sub(r"(?<=\d),\s*[a-z]\)(?=\s+[A-Z])", ", ", normalized)
+    marks = re.findall(r"\{v\d+\}|\d{1,2}|[*∗†‡§#]", normalized)
+    initialled_list = (
+        normalized.count(";") >= 2 and len(re.findall(r"\b[A-Z]\.", normalized)) >= 2
+    )
+    if not initialled_list and (
+        not marks
+        or (
+            len(marks) < 2
+            and not re.search(r"\b[A-Z]\.", normalized)
+            and not (normalized.count(",") >= 2 and re.search(r" [A-Z] ", normalized))
+        )
+    ):
+        return False
+    names = re.sub(r"\{v\d+\}|\d+|[*∗†‡§#]", " ", normalized).replace(";", ",")
+    if looks_like_affiliation(names):
+        return False
+    entries = [name.split() for name in re.split(r",|\band\b|&", names) if name.strip()]
+    if not looks_like_author_list(names) and not (
+        (len(marks) >= 2 or normalized.count(",") >= 2)
+        and len(entries) >= 2
+        and all(any(len(t) > 1 for t in entry) for entry in entries)
+        and ("∗" in normalized or re.search(r"\b[A-Z]\b", names))
+    ):
+        return False
+    return len(entries) >= 2 and all(
+        2 <= len(words) <= 6
+        and all(
+            _STRICT_BYLINE_NAME_TOKEN_RE.fullmatch(word)
+            or re.fullmatch(r"[A-Z]|(?:[A-Z]\.){2,4}", word)
+            for word in words
+        )
+        for words in entries
+    )
+
+
+def is_byline_after_by(previous: str, text: str) -> bool:
+    """A thesis title page often uses three blocks: title, 'by', name."""
+    if previous.strip().casefold() != "by" or looks_like_affiliation(text):
+        return False
+    tokens = _byline_classification_text(text).split()
+    return 2 <= len(tokens) <= 6 and all(
+        _STRICT_BYLINE_NAME_TOKEN_RE.fullmatch(token) for token in tokens
+    )
+
+
+def _linked_byline(text, bounds, badges):
+    """Keep a badge and the corresponding typeset name block together.
+
+    IEEE membership labels, particles in surnames and multiple affiliation
+    suffixes do not follow the grammar of an unadorned author list. Require
+    a real ORCID target inside the block. Merely mentioning ORCID, or touching
+    the bottom edge of a link in the preceding row, is insufficient.
+    """
+    x0, top, x1, bottom = bounds
+    if not any(x0 <= x <= x1 and top <= y <= bottom for x, y in badges):
+        return False
+    if len(text) > 4000 or looks_like_affiliation(text):
+        return False
+    names = _byline_classification_text(text)
+    if not re.search(r"[,;&]|\band\b", names) or len(re.findall(r"\b[A-Z]", names)) < 3:
+        return False
+    particles = {"and", "van", "von", "der", "den", "del", "dos", "das", "the"}
+    return all(word in particles for word in re.findall(r"\b[a-z]{3,}\b", names))
+
+
+def marked_byline_rects(page):
+    """Find bylines split by badges, also after a publisher cover sheet.
+
+    Work from the source text block before the layout detector clips out
+    names. Sidebars at the same height are outside these rectangles.
+    """
+    if page.number not in (0, 1) or page.rotation:
+        return ()
+    height = page.rect.height
+    result = []
+    badges = []
+    for link in page.get_links():
+        if not _ORCID.fullmatch((link.get("uri") or "").rstrip("/")):
+            continue
+        rect = link.get("from")
+        if rect is not None and 0 < rect.width <= 24 and 0 < rect.height <= 24:
+            badges.append(((rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2))
+    blocks = page.get_text("blocks", flags=0)
+    for index, (x0, top, x1, bottom, text, *_) in enumerate(blocks):
+        if top < height * 0.04 or bottom > height * 0.55:
+            continue
+        if (
+            is_marked_byline(text)
+            or _linked_byline(text, (x0, top, x1, bottom), badges)
+            or (
+                index
+                and abs(sum(blocks[index - 1][0:3:2]) - (x0 + x1))
+                < page.rect.width * 0.1
+                and 0 <= top - blocks[index - 1][3] <= height * 0.05
+                and is_byline_after_by(blocks[index - 1][4], text)
+            )
+        ):
+            result.append((x0, height - bottom, x1, height - top))
+        elif looks_like_affiliation(text) and "\n" in text.strip():
+            # A single publisher block can also include the address. Request
+            # the actual row geometry so the address still reaches translation.
+            prefix = []
+            for line in text.splitlines():
+                if looks_like_affiliation(line):
+                    break
+                prefix.append(line)
+            if prefix and is_marked_byline(" ".join(prefix)):
+                for block in page.get_text("dict", flags=0)["blocks"]:
+                    if tuple(block["bbox"]) != (x0, top, x1, bottom):
+                        continue
+                    for line in block["lines"][: len(prefix)]:
+                        a, b, c, d = line["bbox"]
+                        result.append((a, height - d, c, height - b))
+    return tuple(result)
+
+
+def front_matter_rows(blocks, page_height):
+    """Recover centered publication information from source line geometry.
+
+    A small raised digit can otherwise set the font size for several
+    addresses. Group each address with its own wrapped postal line, before
+    italics, links and commas can split it into independent formula runs.
+    """
+    dates = []
+    for block in blocks:
+        for line in block.get("lines", ()):
+            if (
+                line.get("dir", (1, 0)) != (1, 0)
+                or line["bbox"][1] > page_height * 0.45
+            ):
+                continue
+            text = "".join(span.get("text", "") for span in line["spans"]).strip()
+            if line["bbox"][1] < page_height * 0.1 and re.fullmatch(
+                r"[A-Z][A-Z. \-]{5,}\d{1,4},\s*\d{4,8}\s*\((?:19|20)\d{2}\)", text
+            ):
+                yield "publisher_identity", line["bbox"]
+            if re.fullmatch(
+                r"\(Received\s+\d{1,2}\s+[A-Za-z]+\s+(?:19|20)\d{2};"
+                r".{0,160}published\s+\d{1,2}\s+[A-Za-z]+\s+(?:19|20)\d{2}\)",
+                text,
+            ):
+                dates.append(line["bbox"][1])
+                if len(block.get("lines", ())) == 1:
+                    yield "publication_dates", line["bbox"]
+    for block in blocks:
+        lines = block.get("lines", ())
+        if not lines or not any(
+            0 <= top - lines[-1]["bbox"][3] < 0.04 * page_height for top in dates
+        ):
+            continue
+        rows = []
+        for line in lines:
+            spans = [s for s in line["spans"] if s.get("text", "").strip()]
+            if not spans or line.get("dir", (1, 0)) != (1, 0):
+                break
+            first = spans[0]
+            if (
+                len(spans) > 1
+                and re.fullmatch(r"\d{1,2}", first["text"].strip())
+                and first.get("size", 0) < spans[1].get("size", 0) * 0.85
+                and int(first["text"]) == len(rows) + 1
+            ):
+                rows.append([])
+                spans = spans[1:]
+            elif not rows and len(lines) == 1:
+                rows.append([])
+            if not rows or not all(
+                re.search(r"Italic|Oblique", s.get("font", ""), re.I) for s in spans
+            ):
+                break
+            rows[-1].append(line)
+        else:
+            for row in rows:
+                text = " ".join("".join(s["text"] for s in l["spans"]) for l in row)
+                if (
+                    not re.search(r"\b\d{4,6}\b", text)
+                    or text.count(",") < 2
+                    or re.search(r"[=<>@]|https?://", text)
+                    or (
+                        len(rows) == 1
+                        and not re.search(
+                            r"\b(?:Computing|Institute|Laboratory|University|Corporation|Ltd|Inc)\b",
+                            text,
+                        )
+                    )
+                ):
+                    break
+            else:
+                for row in rows:
+                    yield "postal_affiliation", (
+                        min(l["bbox"][0] for l in row),
+                        row[0]["bbox"][1],
+                        max(l["bbox"][2] for l in row),
+                        row[-1]["bbox"][3],
+                    )
+
+
+def table_author_cells(texts, paragraphs, formulas) -> set[int]:
+    """Recognize the author column of a reference table and its continued pages."""
+    headers = [
+        p
+        for text, p in zip(texts, paragraphs)
+        if p.region_kind == "table_cell"
+        and re.fullmatch(r"(?:lead |first )?authors?", text.strip(), re.I)
+    ]
+    continued = any(
+        p.region_kind == "table_caption" and re.search(r"\bcontinued\b", text, re.I)
+        for text, p in zip(texts, paragraphs)
+    )
+    if not headers and not continued:
+        return set()
+    cells = []
+    for i, (text, paragraph) in enumerate(zip(texts, paragraphs)):
+        if paragraph.region_kind != "table_cell" or not re.fullmatch(
+            r"[A-ZÀ-Þ][A-Za-zÀ-ÖØ-öø-ÿ'’.-]+(?:\{v\d+\})?", text.strip()
+        ):
+            continue
+        if headers and not any(
+            abs(paragraph.x0 - h.x0) < h.size and paragraph.y0 < h.y0 for h in headers
+        ):
+            continue
+        # Also require a tightly aligned year and bracketed citation to the
+        # right. Many one-word topic labels look just like surnames.
+        for j in range(i + 1, min(len(texts), i + 4)):
+            other = paragraphs[j]
+            if (
+                other.x0 <= paragraph.x1
+                or abs(other.y0 - paragraph.y0) > paragraph.size
+            ):
+                continue
+            match = re.fullmatch(r"\{v(\d+)\}", texts[j].strip())
+            if (
+                match
+                and int(match[1]) < len(formulas)
+                and re.match(r"^(?:19|20)\d{2}\s*\[\d+", formulas[int(match[1])])
+            ):
+                cells.append(i)
+                break
+    if len(cells) < 3:
+        return set()
+    columns = [paragraphs[i].x0 for i in cells]
+    # Some rows have short adjacent labels hidden in the same year run.
+    # Only admit additional cells in a confirmed, repeated author column.
+    return {
+        i
+        for i, (text, p) in enumerate(zip(texts, paragraphs))
+        if p.region_kind == "table_cell"
+        and sum(abs(p.x0 - x) < p.size for x in columns) >= 3
+        and re.fullmatch(r"[A-ZÀ-Þ][A-Za-zÀ-ÖØ-öø-ÿ'’.-]+(?:\{v\d+\})?", text.strip())
+        and p not in headers
+    }
+
+
 def author_byline_chars(page: LTPage) -> set[LTChar]:
     """Anchor a strict first-page byline beside publisher identity artwork.
 

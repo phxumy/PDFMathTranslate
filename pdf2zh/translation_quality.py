@@ -88,6 +88,190 @@ def chemical_formula_elements(text: str) -> tuple[str, ...]:
     )
 
 
+def is_scientific_data_cell(text: str) -> bool:
+    """Recognize a complete data cell even when its scripts are opaque.
+
+    Both layout engines can turn parts of a decimal, a deuterated formula or
+    an NMR multiplicity into formula tokens.  Match the *whole* cell. Neither a
+    single capitalized word nor a chemical name is sufficient evidence.
+    """
+    value = text.strip()
+    if not value or len(value) > 512:
+        return False
+    # Whole rows of labelled serial strings contain no natural language.
+    # Require an identifier, both end delimiters and uppercase codes in
+    # every field. Captions and explanatory clauses must remain translatable.
+    serial = r"\d[’'′]-[A-Z]{10,80}-\d[’'′]"
+    series = rf"[A-Za-z][\w.-]{{1,20}}:\s*{serial}"
+    if re.fullmatch(rf"{series}(?:;\s*{series})*[.;]?", value) or re.fullmatch(
+        rf"{serial}(?:\s*\{{v\d+\}}:\s*{serial})*(?:\s*\{{v\d+\}}:)?[.;]?", value
+    ):
+        return True
+    if len(value) > 100:
+        return False
+    if re.fullmatch(
+        r"(?:MeOH|EtOH|MeCN|DMSO|THF|DCM|DMF)\s*\(\d+(?:\.\d+)?%\s+[A-Z]{2,5}\)[.;]?",
+        value,
+    ):
+        return True
+    masked = _FORMULA_PLACEHOLDER_RE.sub("@", value)
+    if "@" in value:
+        return False
+    if re.fullmatch(r"[\d@.,+\-−–±:/()% \t]+", masked):
+        return bool(re.search(r"\d", masked) and re.search(r"[\d@][.,±\-−–:/]", masked))
+    if re.fullmatch(r"[a-z]+@?(?:,\s*(?:@|\d+(?:\.\d+)?))?", masked):
+        multiplicity = re.match(r"[a-z]+", masked)[0]
+        return (multiplicity in _NMR_MULTIPLICITIES or multiplicity == "sep") and (
+            "@" in masked or "," in masked
+        )
+    if re.fullmatch(r"(?:BHT|HMPA)@", masked):
+        return True
+    if re.fullmatch(
+        r"(?:[Tt]ransmon|[Ff]luxonium)(?:\s+\d+(?:\.\d+)?\s*[-–−]\s*\d+(?:\.\d+)?){1,5}",
+        value,
+    ):
+        return True
+    if re.fullmatch(r"(?:Ar)?CH@?\((?:[omp]|o/p|\d+)\)", masked):
+        return True
+    if "@" not in masked or not re.fullmatch(r"[A-Za-z@0-9()]+", masked):
+        return False
+    # D is deuterium in solvent headings. Do not mistake fragments of a
+    # sentence (e.g. "In{v1}" or "As{v2}") for element sequences.
+    atoms = re.findall(r"[A-Z][a-z]?", masked)
+    return (
+        len(atoms) >= 2
+        and "".join(atoms) == re.sub(r"[@0-9()]", "", masked)
+        and all(a in _CHEMICAL_ELEMENTS or a == "D" for a in atoms)
+        and any(a in {"C", "H", "D"} for a in atoms)
+    )
+
+
+_SOLUTION_FORMULA = r"[A-Z][a-z]?(?:[A-Z][a-z]?|\d|\{\{?v\d+\}\}?){1,48}"
+_SOLUTION_PAIR = re.compile(
+    rf"(?<![A-Za-z])(?P<solute>{_SOLUTION_FORMULA})\s*in\s+"
+    rf"(?P<solvent>{_SOLUTION_FORMULA})(?![A-Z\d])"
+)
+
+
+def has_reversed_solution_relation(source: str, target: str) -> bool:
+    """Reject 'X 中的 Y' when the source identifies X as dissolved in Y.
+
+    Token order alone does not establish which formula is the solvent. Limit
+    the check to an explicit pair of chemical formulas and a reversed Chinese
+    construction; do not infer roles from an unordered list of reagents.
+    """
+    if "in " not in source or "中" not in target:
+        return False
+    for match in _SOLUTION_PAIR.finditer(source):
+        solute, solvent = match.groups()
+        if solute == solvent or not all(
+            re.search(r"\d", formula)
+            and chemical_formula_elements(
+                _FORMULA_PLACEHOLDER_RE.sub("2", formula).replace("D", "H")
+            )
+            for formula in (solute, solvent)
+        ):
+            continue
+        if re.search(
+            re.escape(solute) + r"\s*中\s*的\s*" + re.escape(solvent),
+            target,
+        ):
+            return True
+    return False
+
+
+def mask_reference_formulas(source: str, target: str) -> tuple[str, str] | None:
+    """Validate source formula identities before checking a title for prose.
+
+    A repeated element with a count or a variable stoichiometric suffix is a
+    formula, not a sequence of leftover English words. Keep the same complete
+    token (including any protected minus sign) in the translated title.
+    """
+    for symbol in re.findall(r"\b[A-Z][a-z]/[A-Z][a-z]\b", source):
+        if not all(s in _CHEMICAL_ELEMENTS for s in symbol.split("/")):
+            continue
+        if target.count(symbol) != source.count(symbol):
+            return None
+        source, target = source.replace(symbol, " "), target.replace(symbol, " ")
+    tokens = re.finditer(r"(?<![A-Za-z0-9])(?:[A-Za-z0-9()+−–-]|\{v\d+\})+", source)
+    for token in tokens:
+        value = token[0]
+        if value.startswith("(") and value.endswith(")"):
+            value = value[1:-1]
+        if not 3 <= len(value) <= 80:
+            continue
+        visible = _FORMULA_PLACEHOLDER_RE.sub("", value)
+        if not re.search(r"\d", visible) and not re.fullmatch(
+            r"[A-Z][a-z]?[-–][A-Z][a-z]?", visible
+        ):
+            continue
+        if visible.count("(") != visible.count(")"):
+            continue
+        atoms = re.sub(r"[\d()x+−–-]", "", visible)
+        if atoms.startswith("A") and re.search(r"\(A\s*:", source):
+            atoms = atoms[1:]
+        if len(chemical_formula_elements(atoms)) < 2:
+            continue
+        if not source.count(value):
+            continue
+        if source.count(value) != target.count(value):
+            return None
+        source, target = source.replace(value, " "), target.replace(value, " ")
+    return source, target
+
+
+def mask_title_identifiers(source: str, target: str) -> tuple[str, str]:
+    """Compare compact technical identifiers as units instead of English words.
+
+    Match only a literal identifier in both texts. Numbers, separators and
+    internal hyphens must agree. Never remove adjacent ordinary title words.
+    """
+    if not re.search(r"[\u3400-\u9fff]", target):
+        return source, target
+    pattern = re.compile(
+        r"(?<![A-Za-z0-9])(?:"
+        r"p\d{1,3}(?:[A-Z][a-z]+\d)?"
+        r"|[a-z]{1,4}[A-Z]{2,}\d+"
+        r"|[a-z]{1,3}[A-Z][A-Za-z]?-\d+-\d[a-z]"
+        r"|[A-Z][a-z]{1,4}\d+/[a-z]+-[A-Z]"
+        r"|[A-Za-z]+-[A-Z]{2,}-[A-Z][A-Z0-9]*\d[A-Z0-9]*"
+        r")(?![A-Za-z0-9])"
+    )
+    for m in reversed(list(pattern.finditer(source))):
+        copy = re.search(
+            r"(?<![A-Za-z0-9])" + re.escape(m[0]) + r"(?![A-Za-z0-9])",
+            target,
+            re.IGNORECASE,
+        )
+        if copy:
+            source = source[: m.start()] + " " + source[m.end() :]
+            target = target[: copy.start()] + " " + target[copy.end() :]
+    return source, target
+
+
+def has_truncated_cited_paragraph(source: str, target: str) -> bool:
+    """Catch an English translation stopping at a quoted Chinese citation.
+
+    Hidden OCR layers can confuse the closing bracket or a page number. Only
+    use a distinctive, unique literal citation at the end of the reply as
+    evidence. A short postscript or an ordinary moved footnote is insufficient.
+    """
+    end = re.search(r'[”"]\s*(\[\d[\dOo]{1,8}\]?)\s*[.。]?\s*$', target)
+    if not end or source.count(end[1]) != 1:
+        return False
+    tail = source.partition(end[1])[2].strip()
+    return tail.startswith("。") and len(re.findall(r"[\u3400-\u9fff]", tail)) >= 24
+
+
+def has_json_output_suffix(source: str, target: str) -> bool:
+    """An extraneous JSON terminator can leak even from a valid JSON string."""
+    return bool(
+        re.search(r'"\s*]\s*}$|"\s*}$', target)
+        and "}" not in _FORMULA_PLACEHOLDER_RE.sub("", source)
+        and "{" not in _FORMULA_PLACEHOLDER_RE.sub("", target)
+    )
+
+
 def has_changed_author_scope(source: str, target: str) -> bool:
     """Reject narrowing a statement about article authors to correspondence."""
     return bool(
@@ -393,6 +577,8 @@ def is_spectroscopy_peak_list(text: str) -> bool:
 def is_measurement_unit_fragment(text: str) -> bool:
     """Recognize closed velocity and CYP-abundance units with outer punctuation."""
     punctuation = r"[\s()[\]{},.;:!?（）［］，。；：！？]*"
+    if re.fullmatch(r"\s*(?:\{v\d+\}|\{\{v\d+\}\})?\s*[kMG]?Hz[.,;)]?\s*", text):
+        return True
     return (
         re.fullmatch(
             rf"{punctuation}(?:(?:mm|cm|m)\s*/\s*s|pmol\s+CYP\s*/\s*mg\s+HLM){punctuation}",
@@ -437,6 +623,9 @@ def is_math_expression_only(text: str) -> bool:
         "arcsin",
         "arccos",
         "arctan",
+        "atan",
+        "asin",
+        "acos",
         "sinh",
         "cosh",
         "tanh",
@@ -496,6 +685,9 @@ def is_assay_measurement_label(text: str) -> bool:
     remain translatable.
     """
     visible = _FORMULA_PLACEHOLDER_RE.sub(" ", text)
+    # A column break can remove the hyphen from the registered assay name.
+    # Normalize only the classification copy, never the rendered label.
+    visible = re.sub(r"\b(ADP|CellTiter)\s+Glo\b", r"\1-Glo", visible)
     words = re.findall(r"[A-Za-zμµ][A-Za-z0-9μµ]*(?:[-_][A-Za-z0-9]+)*", visible)
     anchors = {
         "ADP-Glo",
@@ -1041,6 +1233,16 @@ def has_omitted_scientific_content(source: str, target: str) -> bool:
     """
     source = unicodedata.normalize("NFKC", source)
     target = unicodedata.normalize("NFKC", target)
+    # A following display supplies the condition on the iterate. Putting
+    # the variable after 满足 as its object reverses that role.
+    if re.fullmatch(
+        r"\s*(?:an?\s+)?iterate\s+\{v\d+\}\s+satisfying\s*", source, re.I
+    ) and re.search(
+        r"(?:满足|滿足)\s*\{v\d+\}\s*的\s*$|"
+        r"^\s*迭代\s*(?:满足|滿足).{0,8}的\s*\{v\d+\}",
+        target,
+    ):
+        return True
     if _has_reversed_half_life_exception(
         source, target
     ) or _has_invented_dioxane_addition(source, target):
@@ -1566,9 +1768,7 @@ def normalize_scientific_cross_reference_placement(
         masked_source
     ):
         group_pattern = _target_reference_group_pattern(kind, identifiers, separators)
-        matches = tuple(
-            group_pattern.finditer(_mask_cross_reference_opaque_text(normalized))
-        )
+        matches = _balanced_cross_reference_matches(group_pattern, normalized)
         key = (kind, identifiers, separators)
         used = consumed_groups.get(key, 0)
         if len(matches) <= used:
@@ -1741,6 +1941,18 @@ def _source_reference_groups(
                     r"[（(]\s*(?P<letter>[A-Za-z])\s*[）)]", source[item_start:]
                 )
                 if item is None and previous_panel is not None and shorthand_panel:
+                    # "... as in Fig. 1(g), (b) a pulse ..." moves to the
+                    # caption's next item, not a reference to panel 1(b).
+                    if (
+                        not plural
+                        and separator["separator"].strip() == ","
+                        and re.match(
+                            r"\s+(?:a|an|the)\s+[A-Za-z]",
+                            source[item_start + shorthand_panel.end() :],
+                            re.I,
+                        )
+                    ):
+                        break
                     # ``Figs. 4(c) and (d)`` repeats only the panel suffix.
                     # Retain the inherited number so its second panel cannot
                     # silently disappear or attach to an unrelated figure.
@@ -1822,8 +2034,7 @@ def _target_reference_group_pattern(
         for identifier in identifiers
     ]
     wrapped = [
-        rf"(?:[（(]\s*{item}\s*[）)]|[［\[]\s*{item}\s*[］\]]|"
-        rf"{item}(?!\s*[）)］\]]))"
+        rf"(?:[（(]\s*{item}\s*[）)]|[［\[]\s*{item}\s*[］\]]|" rf"{item})"
         for item in bare
     ]
     for index in range(1, len(identifiers)):
@@ -2289,9 +2500,53 @@ def _is_cjk_compatibility_ideograph(char: str) -> bool:
     return 0xF900 <= codepoint <= 0xFAFF or 0x2F800 <= codepoint <= 0x2FA1F
 
 
+_NAMED_ORGANIZATION = re.compile(
+    r"\b(?:"
+    r"(?:IEEE|ACM)\s+(?:Transactions\s+on|TRANSACTIONS\s+ON|Journal\s+of|JOURNAL\s+OF)"
+    r"|[A-Z][A-Za-z'-]+\s+(?:Centre|Center|Institute)\s+for"
+    r")(?:\s+(?:[A-Z][A-Za-z'-]*,?|of|and|the|for|in|on)){2,12}"
+    r"(?=\s*[(（](?P<acronym>[A-Z][A-Z0-9-]{1,15})\b)"
+)
+_INITIALS = re.compile(r"(?<![A-Za-z])[A-ZÀ-Þ]\.(?:-?[A-ZÀ-Þ]{1,3}\.){1,3}")
+_FUNDER_NAME = re.compile(
+    r"\b(?:[A-Z][A-Za-z'-]*\s+)(?:(?:[A-Z][A-Za-z'-]*|and|of|for)\s+){1,9}"
+    r"(?:Foundation|Society|Center|Centre|Initiative|Fellowship|Institute)\b"
+)
+
+
+def _mask_named_organizations(source: str, target: str) -> tuple[str, str]:
+    """Ignore a source-anchored official name with its acronym in running prose."""
+    if not re.search(r"[\u3400-\u9fff]", target):
+        return source, target
+    # A long list of contributors' initials is often interleaved with the
+    # description of their work. Check the work even when all initials match.
+    initials = _INITIALS.findall(source)
+    if len(initials) >= 3 and initials == _INITIALS.findall(target):
+        source, target = _INITIALS.sub(" ", source), _INITIALS.sub(" ", target)
+    if re.search(r"\b(?:acknowledg\w*|support(?:ed)?|funded|thank)\b", source, re.I):
+        for m in reversed(list(_FUNDER_NAME.finditer(source))):
+            name = re.sub(r"\s+", " ", m[0])
+            if name in target:
+                source = source[: m.start()] + " " + source[m.end() :]
+                target = target.replace(name, " ", 1)
+    for match in reversed(list(_NAMED_ORGANIZATION.finditer(source))):
+        name = match[0]
+        if not source[: match.start()].strip():
+            continue
+        acronym = match["acronym"]
+        pattern = re.compile(
+            re.escape(name) + rf"(?=\s*[(（]{re.escape(acronym)}\b)", re.I
+        )
+        if pattern.search(target):
+            source = source[: match.start()] + " " + source[match.end() :]
+            target = pattern.sub(" ", target, count=1)
+    return source, target
+
+
 def has_suspicious_english_residue(source: str, target: str) -> bool:
     """Return whether translated prose conservatively looks left in English."""
 
+    source, target = _mask_named_organizations(source, target)
     clean_source = _strip_non_prose(source)
     clean_target = _strip_non_prose(target)
     source_words = _english_words(clean_source)
@@ -2449,6 +2704,7 @@ def has_suspicious_reference_title_residue(source: str, target: str) -> bool:
     names and short technical terms below that threshold remain conservative.
     """
 
+    source, target = mask_title_identifiers(source, target)
     if has_unchanged_translatable_english(
         source,
         target,

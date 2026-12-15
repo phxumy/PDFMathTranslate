@@ -16,8 +16,62 @@ _TRANSLATABLE_CAPTION_REGION_KINDS = frozenset(
 _RUNNING_HEADER_SOURCE_REGION_KINDS = frozenset({"", "plain text"})
 
 
+_PANEL_CREDIT = (
+    r"[a-z]\s*,\s*[Rr]ef\.\s*\d+[a-z]?"
+    r"(?:\s*,?\s*[©Ⓒ]\s*(?:19|20)\d{2}\s+[A-Z][A-Za-z0-9.-]*)?"
+)
+_PANEL_CREDITS = re.compile(
+    rf"(?:^|(?<=:))\s*{_PANEL_CREDIT}(?:\s*;\s*{_PANEL_CREDIT})*[.;]?\s*$"
+)
+
+
+def split_panel_credits(text: str) -> tuple[str, str] | None:
+    """Keep panel letters, reference numbers and copyright holders together."""
+    if "©" not in text and "Ⓒ" not in text:
+        return None
+    match = _PANEL_CREDITS.search(text)
+    if match and re.search(r"[©Ⓒ]", match[0]):
+        return text[: match.start()], match[0]
+    return None
+
+
+def is_software_release_reference(text: str) -> bool:
+    """A product/module/release citation has no translatable work title."""
+    return bool(
+        re.fullmatch(
+            r"\s*(?:\[\d+\]|\d+[.)])\s*"
+            r"[“\x22][A-Za-z0-9+.-]+(?: [A-Za-z0-9+.-]+){0,5},?[”\x22],?\s+"
+            r"[A-Z0-9][a-zA-Z0-9+.-]*(?:\s+[A-Z0-9][a-zA-Z0-9+.-]*){0,3},\s*"
+            r"(?i:release|version)\s*,?\s*[RrVv]?\d+(?:\.\d+)*,\s*"
+            r"(?:19|20)\d{2}\.?\s*",
+            text,
+        )
+    )
+
+
+def is_correspondence_names(text: str) -> bool:
+    """Stand-alone names following correspondence or contribution labels."""
+    text = text.strip()
+    name = r"(?:[A-Z]\.\s*){1,4}[A-ZÀ-Þ][A-Za-zÀ-ÖØ-öø-ÿ'’\-]+"
+    word = r"[A-ZÀ-Þ][a-zà-öø-ÿ'’\-]+"
+    full_name = rf"{word}\s+(?:[A-Z]\.\s+){{0,2}}{word}"
+    return bool(
+        re.fullmatch(rf"{name}\s+(?:or|and)\s+{name}\.?", text)
+        or re.fullmatch(rf"\[\[PDF2ZH_FLOW_\d+\]\]\s*\({name}\)\.?", text)
+        or (
+            re.search(r"\s[A-Z]\.\s", text)
+            and re.fullmatch(rf"{full_name},\s+{full_name}\.", text)
+        )
+    )
+
+
 def is_quantum_gate_label(text: str) -> bool:
     """Preserve a standalone standard gate identifier, never surrounding prose."""
+    if re.fullmatch(
+        r"(?:Pauli[-–](?:[XYZ]|\{v\d+\})|Hadamard\s*\((?:H\)|\{v\d+\}\)?)|\(CNOT\))",
+        text.strip(),
+    ):
+        return True
     return bool(
         re.fullmatch(
             r"(?:√\s*)?(?:iSWAP|SWAP|CNOT|CX|CY|CZ|CV|CCX|CCZ|QFT|ECP|fSim)"
@@ -130,6 +184,62 @@ class ExactReplacement:
 
 
 _FORMULA_RE = re.compile(r"\{\s*v([\d\s]+)\s*\}", re.IGNORECASE)
+
+
+def is_stoichiometric_fragment(text: str, formula_texts: Sequence[str]) -> bool:
+    """Identify a complete formula split at its first subscript by the PDF."""
+    if not formula_texts or not re.fullmatch(
+        r"\s*\(?[A-Z][a-z]?\{v\d{1,8}\}\.?\s*", text
+    ):
+        return False
+    from pdf2zh.translation_quality import chemical_formula_elements
+
+    index = int(_FORMULA_RE.search(text)[1])
+    if index >= len(formula_texts) or not formula_texts[index]:
+        return False
+    resolved = _FORMULA_RE.sub(lambda m: formula_texts[index], text).strip().rstrip(".")
+    if not re.fullmatch(r"[A-Za-z\d()+.−\-]+", resolved):
+        return False
+    if resolved.count("(") != resolved.count(")") or not re.search(r"\d", resolved):
+        return False
+    chains = re.findall(r"\(([^()]+)\)(?:\d+[−-])?[xyz]", resolved)
+    if chains:
+        remainder = re.sub(r"\([^()]+\)(?:\d+[−-])?[xyz]", "", resolved)
+        return not remainder and all(
+            len(chemical_formula_elements(c)) >= 2 for c in chains
+        )
+    return len(chemical_formula_elements(resolved)) >= 2
+
+
+def is_table_function_call(text: str, formula_texts: Sequence[str]) -> bool:
+    """Only preserve complete calls whose argument list is data, not prose."""
+    if not re.match(r"^[a-z][\w.]*\(", text.strip()):
+        return False
+    expression = _FORMULA_RE.sub(
+        lambda match: (
+            formula_texts[int(match[1])]
+            if match[1].isdecimal()
+            and len(match[1]) <= 8
+            and int(match[1]) < len(formula_texts)
+            else match[0]
+        ),
+        text.strip(),
+    )
+    operand = r"(?:[a-zA-Z]|[-+]?\d+(?:\.\d+)?)"
+    argument = r"(?:[A-Za-z_]\w*|[-+]?\d+(?:\.\d+)?)"
+    if re.fullmatch(
+        rf"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\(\s*(?:{argument}(?:\s*,\s*{argument})*)?\s*\)",
+        expression,
+    ):
+        return True
+    return bool(
+        re.fullmatch(
+            rf"[a-z][A-Za-z0-9_.]*\(\s*{operand}(?:\s*,\s*{operand})+\s*\)",
+            expression,
+        )
+    )
+
+
 _PLACEHOLDER_RE = re.compile(r"\{\s*v[\d\s]+\s*\}", re.IGNORECASE)
 _REFERENCE_HEADING_RE = re.compile(
     r"\s*(?:references(?:\s+and\s+notes)?|methods\s+references|"
@@ -205,6 +315,12 @@ def _formula_marker_number(
     except (IndexError, TypeError, ValueError):
         return None
     normalized = _compact_digits(formula_text)
+    # A superscript number and an overprinted, unmapped accent on the
+    # following initial may occupy one run. Keep the run intact. Its number
+    # must still satisfy the surrounding citation and sequence checks.
+    decorated = re.fullmatch(r"(\d{1,3})\(cid:\d+\)", normalized)
+    if decorated:
+        normalized = decorated[1]
     wrapped = re.fullmatch(
         r"(?:\((\d{1,3})\)|\[(\d{1,3})\]|（(\d{1,3})）|［(\d{1,3})］)", normalized
     )
@@ -264,7 +380,8 @@ def find_reference_markers(
             "dotted",
         ),
         (
-            r"(?<![\dA-Za-z])(\d(?:\s*\d){0,2})" r"(?=(?:[A-Z]\.\s*){1,4}[A-Z])",
+            r"(?<![\dA-Za-z])(\d(?:\s*\d){0,2})"
+            r"(?=(?:[A-Z]\.(?:-?[A-Z]\.)?\s*){1,4}[A-Z])",
             "tight-initial",
         ),
         (
@@ -754,6 +871,18 @@ def looks_like_reference_title_prefix(text: str) -> bool:
     year = re.search(r"\s+(?:19|20)\d{2}[a-z]?\s*$", compact)
     if year:
         compact = compact[: year.start()].rstrip()
+        if re.fullmatch(
+            r"\[\d+\]\s+[A-Z][A-Z0-9&.-]{2,},\s*(?:Inc|Corp|Ltd)\.", compact
+        ):
+            return True
+        # In author-year lists a single lower-case initial is occasionally
+        # present in the source. Require a list of other undotted initials.
+        if len(re.findall(r"\b[A-Z][a-z'-]+\s+[A-Z](?=,| and |$)", compact)) >= 3:
+            compact = re.sub(
+                r"\b([A-Z][a-z'-]+) ([a-z])(?=, [A-Z])",
+                lambda m: m[1] + " " + m[2].upper(),
+                compact,
+            )
     elif not compact.endswith((".", ",")):
         return False
     author = compact.rstrip("., ")
@@ -1087,8 +1216,21 @@ class DocumentTranslationPolicy:
     ) -> SegmentPlan:
         text = segment.text
         stripped = text.strip()
-        if not stripped:
+        if (
+            not stripped
+            or is_stoichiometric_fragment(text, formula_texts)
+            or (
+                segment.region_kind == "table_cell"
+                and is_table_function_call(text, formula_texts)
+            )
+        ):
             return SegmentPlan(segment, (SegmentPart(ROLE_PRESERVE, text),))
+
+        credits = split_panel_credits(text)
+        if credits:
+            prefix, names = credits
+            parts = (SegmentPart(ROLE_TRANSLATE, prefix),) if prefix else ()
+            return SegmentPlan(segment, parts + (SegmentPart(ROLE_PRESERVE, names),))
 
         if segment.region_kind == "publisher_text":
             citation = re.match(r"\s*To cite this article:\s*", text)

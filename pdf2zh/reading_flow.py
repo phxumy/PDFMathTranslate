@@ -229,7 +229,7 @@ def _column_index(segment: FlowSegment) -> int | None:
 
 
 def _resolved_reference_text(text: str, formula_texts: Sequence[str] = ()) -> str:
-    return (
+    resolved = (
         re.sub(
             r"\{v(\d+)\}",
             lambda m: (
@@ -239,6 +239,14 @@ def _resolved_reference_text(text: str, formula_texts: Sequence[str] = ()) -> st
         )
         .rstrip()
         .replace("−", "-")
+    )
+    # Italic runs can have no explicit space glyph between the journal name
+    # and the volume. Restore the field boundary on the scoring copy only.
+    resolved = re.sub(r"\betal\.", "et al.", resolved)
+    return re.sub(
+        r"(?<=[A-Za-z.])(?=\d{1,4},\s*\d+(?:[-–]\d+)?\s*\((?:19|20)\d{2}\))",
+        " ",
+        resolved,
     )
 
 
@@ -267,13 +275,24 @@ def _reference_tail(
     )
     if region is None:
         markers = find_reference_markers(segment.text)
+        resolved = _resolved_reference_text(segment.text, segment.formula_texts)
+        explicit_author = re.match(
+            r"^\s*(?:\d+\.|\[\d+\])\s+[A-Z][A-Za-z'’-]+,\s*"
+            r"(?:[A-Z]\.\s*|-){1,8}et al\.\s+[A-Z]",
+            resolved,
+        )
         if (
             len(markers) != 1
             or segment.text[: markers[0].start].strip()
-            or not _has_incomplete_reference_author_structure(
-                segment.text[markers[0].end :]
+            or (
+                not explicit_author
+                and (
+                    not _has_incomplete_reference_author_structure(
+                        segment.text[markers[0].end :]
+                    )
+                    or reference_entry_score(segment.text) < 3
+                )
             )
-            or reference_entry_score(segment.text) < 3
         ):
             return None
         marker = markers[0]
@@ -549,6 +568,20 @@ def _compatible_boundary(
         and _first_alpha_is_lower(right.text)
         and len(_ENGLISH_WORD_RE.findall(right.text)) <= 4
     )
+    if kind == "page" and right.y1 >= right.page_height * 0.8:
+        # A display can follow just a few words on the new page. Allow a
+        # narrower continuation when the broken word is also printed in
+        # full in the preceding paragraph. Otherwise retain the width gate.
+        prefix = re.search(r"\b([a-z]{2,})-\s*$", left.text)
+        suffix = re.match(r"\s*([a-z]{2,})\b", right.text)
+        short_word_tail = bool(
+            prefix
+            and suffix
+            and right.width < left.width
+            and re.search(
+                rf"\b{prefix[1]}{suffix[1]}\b", left.text[: prefix.start()], re.I
+            )
+        )
     if min(left.width, right.width) / largest_width < 0.72 and not short_word_tail:
         return False, ()
     if left.y0 > left.page_height * 0.28 and not above_bottom_figure:
@@ -904,9 +937,31 @@ def detect_reference_continuation(
             markers = find_reference_markers(next_segment.text)
             if not markers or next_segment.text[: markers[0].start].strip():
                 continue
+            # A hanging indent can leave a short, individually detected
+            # continuation above the following full-width numbered entry.
+            # Use that entry's column only when a complete venue/year suffix
+            # and a small positive indent confirm the continuation.
+            hanging = (
+                not same_page
+                and head_segment.size
+                < head_segment.x0 - next_segment.x0
+                <= 2.5 * head_segment.size
+                and head_segment.x1 <= next_segment.x1 + head_segment.size
+                and re.search(
+                    r"\d+\s*,\s*\d+(?:[-–]\d+)?\s*\((?:19|20)\d{2}\)\.?\s*$",
+                    _resolved_reference_text(
+                        head_segment.text, head_segment.formula_texts
+                    ),
+                )
+            )
             if (
-                _column_index(head_segment) != _column_index(next_segment)
-                or abs(head_segment.x0 - next_segment.x0) > head_segment.size
+                (
+                    not hanging
+                    and (
+                        _column_index(head_segment) != _column_index(next_segment)
+                        or abs(head_segment.x0 - next_segment.x0) > head_segment.size
+                    )
+                )
                 or not -0.2 * head_segment.size
                 <= head_segment.y0 - next_segment.y1
                 <= 2.5 * head_segment.size
@@ -919,7 +974,11 @@ def detect_reference_continuation(
             marker = markers[0]
             heads.append(
                 _ReferenceHead(
-                    head_segment,
+                    (
+                        replace(head_segment, x0=next_segment.x0, x1=next_segment.x1)
+                        if hanging
+                        else head_segment
+                    ),
                     FragmentSpan(head_segment.ref, 0, len(head_segment.text)),
                     marker.number,
                     marker.prefix,

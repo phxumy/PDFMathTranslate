@@ -8,6 +8,66 @@ from pdfminer.pdftypes import dict_value, stream_value
 from pdfminer.psparser import literal_name
 
 
+def restore_scientific_symbol_maps(document, pages) -> bool:
+    """Supply missing text mappings for legacy Type 1 symbol fonts.
+
+    The embedded ChemBats2 001.000 glyphs at 40 and 41 draw plus/minus and
+    equals despite their ASCII parenthesis names. With no ToUnicode, the
+    apparent parentheses break both formula detection and prose validation.
+    Require the original font program, metrics and encoding. Change only the
+    in-memory extraction map, never the glyphs, widths or input file.
+    """
+    import re
+
+    seen = set()
+    changed = False
+    for number in pages:
+        for xref, _, kind, name, *_ in document[number].get_fonts():
+            if not xref or xref in seen or kind != "Type1":
+                continue
+            seen.add(xref)
+            if name.split("+")[-1] != "ChemBats2":
+                continue
+            if document.xref_get_key(xref, "ToUnicode")[0] != "null":
+                continue
+            program = document.extract_font(xref)[-1] or b""
+            header = program[:4096]
+            if not all(
+                item in header
+                for item in (
+                    b"/FullName (ChemBats2)",
+                    b"/version (001.000)",
+                    b"dup 40 /parenleft put",
+                    b"dup 41 /parenright put",
+                )
+            ):
+                continue
+            widths = document.xref_get_key(xref, "Widths")[1]
+            if document.xref_get_key(xref, "FirstChar")[1] != "0" or re.findall(
+                r"\d+", widths
+            )[40:42] != ["780", "780"]:
+                continue
+            cmap = document.get_new_xref()
+            document.update_object(cmap, "<<>>")
+            document.update_stream(
+                cmap,
+                b"""/CIDInit /ProcSet findresource begin
+12 dict begin begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /ChemBats-UCS def /CMapType 2 def
+1 begincodespacerange <00> <FF> endcodespacerange
+4 beginbfchar
+<28> <00B1>
+<29> <003D>
+<2B> <002B>
+<2D> <2212>
+endbfchar endcmap CMapName currentdict /CMap defineresource pop end end""",
+            )
+            document.xref_set_key(xref, "ToUnicode", f"{cmap} 0 R")
+            changed = True
+    return changed
+
+
 def repair_stix_replacement_mapping(font, spec) -> None:
     """Expose one known STIX horizontal glyph hidden by a broken ToUnicode.
 

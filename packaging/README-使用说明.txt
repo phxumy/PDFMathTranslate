@@ -69,6 +69,7 @@ OpenAI API：输入 Base URL 和密钥后，选择“刷新 API 模型列表”�
 排版引擎与扫描件
 Fast 是默认标准引擎。纯图片页会自动识别后翻译，已有文字继续使用原文字层。Windows 版内置英、简中、繁中 OCR 数据。其他语言可联网下载或通过 TESSDATA_PREFIX 指定本机数据。
 Precise 使用独立的 Next 2.10.2 / BabelDOC 0.7.1，并复用所选服务。Precise 完成后提供单语和双语文件。旧 Use BabelDOC 是独立的 0.2.33 实验入口。
+Precise 配合 Codex 默认提示词时会先检查跨栏断句。中文输出中若检测到明显叠字、作者上标与单位编号粘连或多条参考文献挤在同一行，程序会显示页码，使用 Fast 对这些页复核并重排。重排仍用当前账号、模型和速度，可能增加少量翻译请求。双语文件保持左右对照。
 命令行示例：pdf2zh.exe --mode precise -s codex paper.pdf
 简单原生文本 PDF 示例：pdf2zh.exe --ultrafast -s openai paper.pdf
 ChatGPT 聊天已废弃，暂停开发。旧配置和原服务入口仍可使用。

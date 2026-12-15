@@ -54,7 +54,7 @@ class ParentChannel:
                     )
 
 
-async def render(job, channel):
+async def render(job, channel, *, collect=False):
     from importlib.metadata import version
 
     if version("pdf2zh-next") != "2.10.2" or version("babeldoc") != "0.7.1":
@@ -65,6 +65,8 @@ async def render(job, channel):
     from pdf2zh_next.translator.utils import get_rate_limiter
     from pdf2zh_next.translator.base_translator import BaseTranslator
 
+    segments = []
+
     class DesktopTranslator(BaseTranslator):
         name = "pdf2zh-desktop"
 
@@ -72,6 +74,9 @@ async def render(job, channel):
             return self.do_translate(text)
 
         def do_translate(self, text, rate_limit_params=None):
+            if collect:
+                segments.append(text)
+                return text
             return channel.request("translate", text)
 
         def llm_translate(self, text, ignore_cache=False, rate_limit_params=None):
@@ -88,7 +93,7 @@ async def render(job, channel):
         translation=dict(
             lang_in=job["lang_in"],
             lang_out=job["lang_out"],
-            output=job["output"],
+            output=str(Path(job["output"]) / "plan") if collect else job["output"],
             qps=job["workers"],
             pool_max_workers=job["workers"],
             ignore_cache=job["ignore_cache"],
@@ -99,7 +104,8 @@ async def render(job, channel):
             pages=job["pages"],
             formular_font_pattern=job["vfont"],
             formular_char_pattern=job["vchar"],
-            skip_clean=job["skip_subset_fonts"],
+            skip_clean=collect or job["skip_subset_fonts"],
+            no_dual=collect,
             disable_rich_text_translate=not job["llm"],
         ),
     )
@@ -115,10 +121,13 @@ async def render(job, channel):
         async for event in events:
             kind = event.get("type")
             if kind in ("progress_start", "progress_update", "progress_end"):
+                percent = event.get("overall_progress", 0) or 0
+                if job.get("plan_columns"):
+                    percent = 0.15 * percent if collect else 15 + 0.85 * percent
                 channel.send(
                     type="progress",
-                    stage=event.get("stage", ""),
-                    percent=event.get("overall_progress", 0),
+                    stage="分析跨栏断句" if collect else event.get("stage", ""),
+                    percent=percent,
                 )
             elif kind == "error":
                 raise RuntimeError(str(event.get("error") or "Next translation failed"))
@@ -127,9 +136,21 @@ async def render(job, channel):
                 break
     if result is None:
         raise RuntimeError("Next 退出前没有生成译文。")
+    if collect:
+        # The Rust translator can request columns out of reading order. Give
+        # the parent all *actual* placeholder strings before any model call.
+        # No part of this layout-only pass is returned as translated output.
+        channel.send(type="plan", texts=segments)
+        return
     channel.send(
         type="result", mono=str(result.mono_pdf_path), dual=str(result.dual_pdf_path)
     )
+
+
+async def run(job, channel):
+    if job.get("plan_columns"):
+        await render(job, channel, collect=True)
+    await render(job, channel)
 
 
 def main():
@@ -156,7 +177,7 @@ def main():
 
             if any(bundled.glob("offline_assets_*.zip")):
                 restore_offline_assets_package(bundled)
-        asyncio.run(render(job, channel))
+        asyncio.run(run(job, channel))
         return 0
     except Exception as exc:
         channel.send(type="error", message=str(exc) or type(exc).__name__)

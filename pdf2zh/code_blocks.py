@@ -17,6 +17,54 @@ _MATH_CALLS = frozenset(
 )
 
 
+def _multiline_call(text: str) -> bool:
+    """Certify a complete listing typeset in an ordinary proportional font."""
+    if (
+        not 4 <= len(text.splitlines()) <= 200
+        or len(text) > 12000
+        or not re.match(r"^\s*\w+\s*=\s*\w+\.\w+\s*\(", text)
+    ):
+        return False
+    try:
+        statements = ast.parse(text.strip()).body
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    if len(statements) != 1 or not isinstance(statements[0], ast.Assign):
+        return False
+    call = statements[0].value
+    return (
+        isinstance(call, ast.Call)
+        and len(call.args) >= 3
+        and all(
+            isinstance(a, ast.Call) and isinstance(a.func, ast.Attribute)
+            for a in call.args
+        )
+    )
+
+
+def source_listing_rects(page):
+    """Protect validated calls including a possible continuation across columns."""
+    if page.rotation:
+        return ()
+    blocks = page.get_text("blocks", flags=0)
+    found = []
+    height = page.rect.height
+    for i, block in enumerate(blocks):
+        text = block[4]
+        if "=" not in text or "(" not in text or "." not in text:
+            continue
+        count = 1
+        if not _multiline_call(text):
+            if i + 1 == len(blocks) or not _multiline_call(
+                text + "\n" + blocks[i + 1][4]
+            ):
+                continue
+            count = 2
+        for x0, top, x1, bottom, *_ in blocks[i : i + count]:
+            found.append((x0, height - bottom, x1, height - top))
+    return tuple(found)
+
+
 @dataclass
 class _CodeLine:
     chars: list[LTChar] = field(default_factory=list)

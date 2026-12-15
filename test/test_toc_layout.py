@@ -160,6 +160,57 @@ def test_three_unaligned_dotted_rows_do_not_establish_page_column():
     assert not detect_toc_layout(value.cur_item).entries
 
 
+def _parallel_contents(*, heading=True, rising=True, numbering=True):
+    value = converter()
+    if heading:
+        text(value, "CONTENTS", 40, 720)
+    for column in range(2):
+        for index in range(6):
+            x = 60 + column * 270
+            y = 690 - index * 30 + column * 30
+            label = ("ABCD12"[index] + ". " if numbering else "") + "Quantum"
+            text(value, label, x, y)
+            if index == 2:
+                y -= 12
+                text(value, "Control", x + 10, y)
+            number = str(index + 1 + 13 * column)
+            if not rising and index == 3:
+                number = "1"
+            text(value, number, x + 220 - len(number) * 5, y)
+    return value
+
+
+def test_undotted_contents_keep_independent_page_columns_and_wrapped_label():
+    value = _parallel_contents()
+    layout = detect_toc_layout(value.cur_item)
+    assert [joined(e.page_number) for e in layout.entries] == [
+        str(n) for n in (*range(1, 7), *range(14, 20))
+    ]
+    assert [e.page_right for e in layout.entries] == [280] * 6 + [550] * 6
+    assert not layout.omitted_chars
+    assert joined(layout.entries[8].chars) == "C.QuantumControl"
+    draft = value.receive_layout(value.cur_item, preview_only=True)
+    assert sum(p.region_kind == "toc_entry" for p in draft.pstk) == 12
+    assert "14" in draft.formula_texts
+
+
+@pytest.mark.parametrize("key", ["heading", "rising", "numbering"])
+def test_numeric_columns_are_insufficient_for_undotted_contents(key):
+    value = _parallel_contents(**{key: False})
+    assert not detect_toc_layout(value.cur_item).entries
+
+
+def test_sans_bold_heading_releases_prose_but_preserves_standalone_variable():
+    value = converter()
+    value.layout_region_types = {0: {1: "title"}}
+    value.fontmap["F1"].fontname = "ABCDEF+CMSSBX10"
+    text(value, "Tutorial: Gate-based computing", 60, 700)
+    text(value, "x", 240, 700)
+    draft = value.receive_layout(value.cur_item, preview_only=True)
+    assert any("Tutorial: Gate-based computing" in part for part in draft.sstk)
+    assert "x" in draft.formula_texts
+
+
 def test_references_in_toc_do_not_change_following_entries_to_bibliography():
     policy = DocumentTranslationPolicy()
     for label in ["References", "2.1 Materials", "J. Smith and A. Jones"]:

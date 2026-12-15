@@ -71,6 +71,23 @@ def rgb(page):
     return np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3)
 
 
+def test_deferred_scan_owns_pixels_after_the_source_pixmap_is_replaced():
+    with make_source() as document:
+        page = document[0]
+        pix = page.get_pixmap()
+        borrowed = np.frombuffer(pix.samples_mv, np.uint8).reshape(
+            pix.height, pix.width, 3
+        )[:, :, ::-1]
+        expected = borrowed.copy()
+        background = prepare_scan_background(page, borrowed)
+        assert background is not None
+        # Check ownership before releasing the pixmap: a regression should
+        # fail the assertion, not dereference freed memory and crash pytest.
+        assert not np.shares_memory(background.preview, borrowed)
+        del borrowed, pix
+        np.testing.assert_array_equal(background.preview, expected)
+
+
 def translate_locally(doc, replacement, *, engine=None):
     page = doc[0]
     scan = prepare_scan_background(page, rgb(page))

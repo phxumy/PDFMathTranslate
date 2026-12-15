@@ -25,6 +25,12 @@ _CONTINUING_ABBREVIATION = re.compile(
     r"(?=\s*[,;:]?\s+\S)",
     re.IGNORECASE,
 )
+_CONTRIBUTOR_INITIALS = re.compile(
+    r"(?<![A-Za-z])[A-ZÀ-Þ]\.(?:-?[A-ZÀ-Þ]{1,3}\.){1,3}(?=\s+[a-z])"
+)
+_PERSON_INITIALS = re.compile(
+    r"(?<![A-Za-z])(?:[A-Z]\.(?:-[A-Z]\.)?\s+){1,4}(?=[A-Z][a-z]{2,})"
+)
 _CONTINUING_STATISTICAL_ABBREVIATION = re.compile(
     r"\b(?:w\.\s*h\.\s*p\.|i\.\s*i\.\s*d\.)"
     rf"(?=\s*,?\s+(?:{_FORMULA}|[a-z]|[A-Z]{{2,}}\s*{_FORMULA}))",
@@ -92,6 +98,8 @@ def scientific_abbreviation_spans(text: str) -> tuple[tuple[int, int], ...]:
         + chemical_abbreviation_spans(text)
         + catalog_abbreviation_spans(text)
         + tuple(match.span() for match in _DEFINED_TABLE_ABBREVIATION.finditer(text))
+        + tuple(match.span() for match in _CONTRIBUTOR_INITIALS.finditer(text))
+        + tuple(match.span() for match in _PERSON_INITIALS.finditer(text))
         + tuple(
             match.span("name")
             for match in re.finditer(

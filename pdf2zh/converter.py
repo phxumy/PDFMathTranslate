@@ -7,6 +7,7 @@ import unicodedata
 from asyncio import CancelledError
 from builtins import id as object_id
 from dataclasses import dataclass
+from itertools import chain
 from enum import Enum
 from string import Template
 from typing import Callable, Dict
@@ -24,7 +25,11 @@ from pdf2zh.openai_access import OpenAIServiceError
 from pdf2zh.text_spacing import add_cjk_latin_spacing
 from pdf2zh.toc_layout import detect_toc_layout, toc_leader_op
 from pdf2zh.code_blocks import code_block_chars
-from pdf2zh.identity_layout import author_byline_chars, orcid_list_chars
+from pdf2zh.identity_layout import (
+    author_byline_chars,
+    orcid_list_chars,
+    table_author_cells,
+)
 from pdf2zh.codex_errors import CodexPermanentError, CodexTranslationValidationError
 from pdf2zh.display_math import detect_display_math
 from pdf2zh.formula_prose import definition_rows, image_adjacent_prose, image_clusters
@@ -145,6 +150,7 @@ _PROSE_ITALIC_FONT_RE = re.compile(
     re.IGNORECASE,
 )
 _PROSE_BOLD_FONT_RE = re.compile(r"(?:bold|demi|semibold)", re.IGNORECASE)
+_CM_PROSE_STYLE_RE = re.compile(r"^CM(?:TI|SL|SSBX)\d")
 _MATH_FONT_RE = re.compile(
     r"(?:^CM(?:I(?!TT)|MI|SY|EX)|RMTMI|MTSY|MTEX|Math|Symbol|Sym$|TeX(?!t)|Euler|"
     r"AdvP[0-9A-Fa-f]+|AdvPSMP\d+)",
@@ -212,6 +218,8 @@ _STRUCTURAL_ITALIC_LABEL_RE = re.compile(
 _SUBSECTION_ITALIC_LABEL_RE = re.compile(
     r"^(?:(?:[A-Z]|\d+(?:\.\d+){0,4})\.\s*[A-Z][A-Za-z-]*"
     r"(?:\s+[A-Za-z][A-Za-z-]*){0,15}|"
+    r"\d+(?:\.\d+){1,4}\.\s*(?=[^=<>]{0,180}[a-z]{3})"
+    r"[A-Z][A-Za-z0-9&,()/'’‐‑– \-]{3,180}|"
     r"(?P<method>(?i:Determination\s+of\s+(?:logD|pKa|aqueous\s+solubility|"
     r"metabolic\s+stability\s+in\s+liver\s+microsomes|"
     r"compound\s+activity\s+on\s+hERG|"
@@ -495,6 +503,36 @@ def _release_formula_prose_suffixes(texts, formulas, owners, paragraphs, text_ch
         if texts[pid].count(marker) != 1:
             continue
         before, after = texts[pid].split(marker)
+        # In peak lists an ordinary italic qualification may wrap across
+        # two runs. Expose only the note and its closing punctuation. None
+        # of the shifts, multiplicities or units is inferred from the note.
+        if re.search(r"\(\s*\d+H,\s*[a-z]{1,4},\s*$", before) and re.search(
+            r"\d+\.\d+\s*[-–−]\s*\d+\.\d+", before
+        ):
+            following = re.match(r"\s*\{v(\d+)\}", after)
+            other = int(following[1]) if following else -1
+            groups = [chars]
+            if following and 0 <= other < len(formulas) and owners[other] == pid:
+                groups.append(formulas[other])
+            note = " ".join(_reconstruct_italic_run(group) for group in groups)
+            if re.fullmatch(
+                r"(?:(?:partially|partly|completely) )?(?:obscured|masked|overlapped) "
+                r"by (?:the )?[A-Z][A-Za-z0-9-]{1,12} (?:peak|signal)\)",
+                note,
+            ) and all(
+                _is_prose_italic_font(c.fontname)
+                for group in groups
+                for c in group
+                if c.get_text().isalpha()
+            ):
+                texts[pid] = (
+                    before
+                    + note
+                    + (after[following.end() :] if len(groups) == 2 else after)
+                )
+                for group in groups:
+                    text_chars[pid].extend(group)
+                continue
         if (
             re.fullmatch(r"[A-Z][A-Za-z]{2,}-", value)
             and re.match(r"(?:design|type|architecture)\b", after)
@@ -632,11 +670,26 @@ def _release_inline_prose_closers(texts, formulas, owners, paragraphs, text_char
                 and qualifier_word[1].lower() not in _MATH_WORDS
             )
             or re.fullmatch(r"\s*(?:c?[Ll]og[PD]|pKa|pH)\s*", explanation) is not None
+            or (
+                re.fullmatch(r"\s*[a-z]{4,}\s*", explanation)
+                and explanation.strip() not in _MATH_WORDS
+                and re.fullmatch(r"\s*=\s*[−+-]?\s*\d+(?:\.\d+)?\s*\)", value)
+                and re.search(r"\b[a-z]{3,}\s+\($", before[: stack[-1] + 1])
+            )
         ) and re.search(r"\d", value) is not None
+        operator_list = (
+            re.fullmatch(r"[+×−÷*/]\)", value)
+            and re.fullmatch(r"\s*(?:and|or)\s*", explanation)
+            and re.search(
+                r"\b(?:unary|binary|operations?|operators?)\s+\($",
+                before[: stack[-1] + 1],
+            )
+        )
         if (
             len(re.findall(r"[A-Za-z]{2,}", explanation)) < 2
             and not percentage_qualifier
             and not numeric_qualifier
+            and not operator_list
         ):
             continue
         formulas[index] = chars[:-1]
@@ -1171,12 +1224,18 @@ def _release_tex_accented_prose_words(
 
 
 def _release_reference_number_labels(
-    segments, formulas, lines, formula_paragraphs, paragraphs, text_chars
+    segments, formulas, lines, formula_paragraphs, paragraphs, text_chars, body_fonts=()
 ):
     """Restore citation labels and subtitle articles hidden as inline math."""
     author = re.compile(
         r"^\s*[A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ'’\-]+,\s*[A-Z](?:\.|[.\-][A-Z])"
     )
+
+    def text_font(char):
+        return (
+            _is_non_math_text_font(char.fontname)
+            or _font_name(char.fontname) in body_fonts
+        )
 
     def expand(value):
         return unicodedata.normalize(
@@ -1193,11 +1252,43 @@ def _release_reference_number_labels(
         paragraph_id = formula_paragraphs[index]
         paragraph = paragraphs[paragraph_id]
         marker = f"{{v{index}}}"
+        # A page range may share a glyph run with a following (b) author
+        # list. Expose only the list marker; retain the exact range glyphs.
+        subentry = re.fullmatch(r"([−–-]\d{1,6}\.|[)])(\([a-z]\))", label)
+        if (
+            subentry
+            and not lines[index]
+            and paragraph.region_kind == "plain text"
+            and segments[paragraph_id].count(marker) == 1
+            and reference_entry_score(expanded[paragraph_id]) >= 5
+            and all(len(c.get_text()) == 1 for c in chars)
+        ):
+            left, right = segments[paragraph_id].split(marker)
+            if re.match(r"\s*[A-Z][A-Za-z'’-]+,\s*[A-Z]\.", right):
+                prefix = subentry[1]
+                if (
+                    prefix == ")"
+                    and re.search(r"\(\d{1,3}$", left)
+                    and subentry[2] == "(a)"
+                ):
+                    segments[paragraph_id] = left + ") (a) " + right.lstrip()
+                    text_chars[paragraph_id].extend(chars)
+                    continue
+                if prefix != ")" and re.search(r"\d$", left.rstrip()):
+                    formulas[index] = chars[:-3]
+                    text_chars[paragraph_id].extend(chars[-3:])
+                    segments[paragraph_id] = (
+                        left + marker + " " + subentry[2] + " " + right.lstrip()
+                    )
+                    continue
         # Superscript labels can absorb the first author's initial, or attach
         # to the preceding italic venue/year across a physical line break.
         # Require bibliography evidence and a small numeral at the column's
         # left edge; ordinary years, volumes, powers and bylines do not qualify.
-        leading = re.fullmatch(r"(?P<number>\d{1,3})[A-Z][A-Za-z]{0,2}", label)
+        leading = re.fullmatch(
+            r"(?P<number>\d{1,3})[A-Z](?:[A-Za-z]{0,2}|(?:\.-?[A-Z]){1,3})",
+            label,
+        )
         trailing = re.search(r"(?<=[.,])(?P<number>\d{1,3})$", label)
         candidate = leading or trailing
         if (
@@ -1218,8 +1309,7 @@ def _release_reference_number_labels(
                 and all(0.5 * em <= ch.size <= 0.85 * em for ch in digits)
                 and paragraph.x0 - 0.5 * em <= digits[0].x0 <= paragraph.x0 + 1.2 * em
                 and all(
-                    _is_non_math_text_font(ch.fontname)
-                    and not _is_non_horizontal_text_matrix(ch.matrix)
+                    text_font(ch) and not _is_non_horizontal_text_matrix(ch.matrix)
                     for ch in digits
                 )
             ):
@@ -1230,7 +1320,7 @@ def _release_reference_number_labels(
                         and 0.15 * em
                         <= _char_baseline(digits[0]) - _char_baseline(ch)
                         <= 0.7 * em
-                        and _is_non_math_text_font(ch.fontname)
+                        and text_font(ch)
                         for ch in initial
                     ):
                         segments[paragraph_id] = left + label + right
@@ -1239,9 +1329,14 @@ def _release_reference_number_labels(
                 if (
                     trailing
                     and re.search(
-                        r"(?:19|20)\d{2}\)?\.\s*$", expand(left) + label[:start]
+                        r"(?:19|20)\d{2}(?:\)|,\s*\d+[–-]\d+)?\.\s*$",
+                        expand(left) + label[:start],
                     )
-                    and re.match(r"\s*[A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ'’\-]+\b", right)
+                    and re.match(
+                        r"\s*(?:[A-Z]\.(?:-[A-Z]\.)?\s*){0,4}"
+                        r"[A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ'’\-]+\b",
+                        right,
+                    )
                     and digits[0].x0 < chars[start - 1].x0 - em
                     and _char_baseline(digits[0]) < _char_baseline(chars[start - 1])
                 ):
@@ -1604,25 +1699,40 @@ def _recover_author_information_affiliations(
     """
     affiliation_rows = [p for p in paragraphs if p.region_kind == "source_affiliation"]
     for pid, paragraph in enumerate(paragraphs):
-        if paragraph.region_kind != "source_affiliation":
+        postal = paragraph.region_kind == "postal_affiliation"
+        if not postal and paragraph.region_kind != "source_affiliation":
             continue
-        paragraph.x1 = max(
-            p.x1 for p in affiliation_rows if abs(p.x0 - paragraph.x0) <= paragraph.size
-        )
+        if not postal:
+            paragraph.x1 = max(
+                p.x1
+                for p in affiliation_rows
+                if abs(p.x0 - paragraph.x0) <= paragraph.size
+            )
         source = segments[pid]
         runs = [formulas[int(m[1])] for m in _FORMULA_MARKER_RE.finditer(source)]
         expanded = _FORMULA_MARKER_RE.sub(
             lambda m: _reconstruct_italic_run(formulas[int(m[1])]), source
         )
-        if not looks_like_affiliation(expanded):
+        if not postal and not looks_like_affiliation(expanded):
             continue
         segments[pid] = expanded
         paragraph.region_kind = "plain text"
         paragraph.affiliation_parts = (SegmentPart(ROLE_AFFILIATION, expanded),)
+        paragraph.postal_row = postal
+        label = re.match(r"^(\d{1,2})\s*(?=[A-Z])", expanded) if postal else None
+        if label:
+            paragraph.affiliation_parts = (
+                SegmentPart(ROLE_PRESERVE, label[1] + " "),
+                SegmentPart(ROLE_AFFILIATION, expanded[label.end() :]),
+            )
         letters = [char for run in runs for char in run if char.get_text().isalpha()]
         if letters:
             paragraph.size = float(np.median([char.size for char in letters]))
-            paragraph.y = float(np.median([char.y0 for char in letters]))
+            paragraph.y = (
+                float(letters[0].y0)
+                if postal
+                else float(np.median([char.y0 for char in letters]))
+            )
         paragraph.brk = True
     name_pattern = re.compile(
         r"(?P<name>[A-Z][A-Za-z.'’\-]+(?:\s+[A-Z][A-Za-z.'’\-]+){1,4})"
@@ -1632,7 +1742,11 @@ def _recover_author_information_affiliations(
     )
     for paragraph_id, source in enumerate(segments):
         paragraph = paragraphs[paragraph_id]
-        if paragraph.region_kind != "plain text" or paragraph.layout_class <= 1:
+        if (
+            paragraph.affiliation_parts
+            or paragraph.region_kind != "plain text"
+            or paragraph.layout_class <= 1
+        ):
             continue
         expanded = source
         expanded_ranges = []
@@ -1681,6 +1795,64 @@ def _recover_author_information_affiliations(
             )
         ):
             continue
+        # The detector can put several italic addresses, their small letter
+        # labels and the receipt date into one block. Require a consecutive
+        # label sequence and a postal affiliation in *every* address.
+        if paragraph.page_id in (0, 1) and expanded_ranges:
+            dated = re.search(r"\s+\(Received\s+\d", expanded)
+            end = dated.start() if dated else len(expanded)
+            labels = list(
+                re.finditer(r"(?:^|(?<=\s))([a-z]|\d{1,2})\s*(?=[A-Z])", expanded[:end])
+            )
+            sequence = [m[1] for m in labels]
+            if (
+                len(labels) >= 2
+                and labels[0].start() == 0
+                and (
+                    sequence == [str(i + 1) for i in range(len(sequence))]
+                    or sequence == list("abcdefghijklmnopqrstuvwxyz"[: len(sequence)])
+                )
+            ):
+                addresses = [
+                    expanded[m.end() : n.start() if n else end].strip()
+                    for m, n in zip(labels, labels[1:] + [None])
+                ]
+                if all(
+                    looks_like_affiliation(address)
+                    and re.search(r"\b\d{5,6}\b", address)
+                    and "," in address
+                    for address in addresses
+                ):
+                    lines = [
+                        SegmentPart(
+                            ROLE_AFFILIATION, f"{number} {address}", break_before=i > 0
+                        )
+                        for i, (number, address) in enumerate(zip(sequence, addresses))
+                    ]
+                    if dated:
+                        lines.append(
+                            SegmentPart(
+                                ROLE_TRANSLATE,
+                                expanded[end:].strip(),
+                                break_before=True,
+                            )
+                        )
+                    segments[paragraph_id] = expanded
+                    paragraph.break_offsets = expanded_breaks
+                    paragraph.affiliation_parts = tuple(lines)
+                    paragraph.brk = True
+                    letters = [
+                        char
+                        for m in _FORMULA_MARKER_RE.finditer(source)
+                        for char in formulas[int(m[1])]
+                        if char.get_text().isalpha()
+                    ]
+                    if letters:
+                        paragraph.size = float(
+                            np.median([char.size for char in letters])
+                        )
+                        paragraph.y = max(char.y0 for char in letters)
+                    continue
         names = []
         for match in name_pattern.finditer(expanded):
             start = match.start()
@@ -2455,6 +2627,50 @@ def _split_parenthetical_variable_definitions(
         paragraph_id = formula_paragraphs[index]
         if len(chars) < 2 or lines[index] or paragraphs[paragraph_id].layout_class <= 1:
             continue
+        # A parameter value embedded in a prose explanation, e.g.
+        # "order k (k = 1 for ReLU)", is not a function application.
+        # Retain both occurrences of k and the equality at their own anchors.
+        if (
+            len(chars) == 4
+            and chars[0].get_text() == chars[2].get_text()
+            and re.fullmatch(r"[A-Za-z]", chars[0].get_text())
+            and chars[1].get_text() == "("
+            and chars[3].get_text() == "="
+            and _is_non_math_text_font(chars[1].fontname)
+        ):
+            marker = f"{{v{index}}}"
+            source = segments[paragraph_id]
+            before, found, after = source.partition(marker)
+            clause = re.match(
+                r"\s*\d+(?:\.\d+)?\s+(?:for|when|in|if)\s+[^(){}]{1,80}"
+                r"(?P<end>\)|\{v(?P<close>\d+)\})",
+                after,
+            )
+            if (
+                found
+                and marker not in after
+                and clause
+                and (
+                    clause["end"] == ")"
+                    or (
+                        int(clause["close"]) < len(formulas)
+                        and "".join(
+                            c.get_text() for c in formulas[int(clause["close"])]
+                        )
+                        == ")"
+                    )
+                )
+                and not any(_is_non_horizontal_text_matrix(ch.matrix) for ch in chars)
+            ):
+                formulas[index] = chars[:1]
+                new_index = len(formulas)
+                formulas.append(chars[2:])
+                lines.append([])
+                offsets.append(offsets[index] + chars[2].y0 - chars[0].y0)
+                formula_paragraphs.append(paragraph_id)
+                segments[paragraph_id] = before + marker + f" ({{v{new_index}}}" + after
+                text_chars[paragraph_id].append(chars[1])
+                continue
         opener, variable = chars[-2:]
         if (
             opener.get_text() != "("
@@ -2807,6 +3023,7 @@ def _recover_detector_boundary_text(
                     and region_types.get(cls)
                     in {
                         "plain text",
+                        "title",
                         "figure_caption",
                         "table_caption",
                         "table_footnote",
@@ -2819,6 +3036,63 @@ def _recover_detector_boundary_text(
 
     recovered: dict[int, int] = {}
     for index, char in enumerate(chars):
+        # A hyphen that just misses the text box at the end of a physical
+        # line still belongs to its word, including at a page boundary.
+        if (
+            index >= 2
+            and classes[index] == 1
+            and char.get_text() == "-"
+            and region_types.get(classes[index - 1]) == "plain text"
+            and classes[index - 2] == classes[index - 1]
+            and all(eligible(i) for i in (index - 2, index - 1, index))
+            and all(c.get_text().islower() for c in chars[index - 2 : index])
+            and _touching_text_glyphs(chars[index - 1], char, max_gap=0.08)
+            and (
+                index == len(chars) - 1
+                or abs(_char_baseline(chars[index + 1]) - _char_baseline(char))
+                > 0.7 * char.size
+            )
+        ):
+            recovered[object_id(char)] = classes[index - 1]
+        # A trailing PDF space just outside a box can strand a title or
+        # split a sentence. Some publishers overlap two trailing spaces
+        # slightly. Bridge only into the next line of the same detection.
+        if (
+            0 < index < len(chars) - 1
+            and classes[index] == 1
+            and char.get_text() == " "
+            and region_types.get(classes[index - 1]) in {"title", "plain text"}
+            and eligible(index)
+        ):
+            end = index + 1
+            while (
+                end < len(chars)
+                and end - index < 3
+                and classes[end] == 1
+                and chars[end].get_text() == " "
+                and eligible(end)
+                and abs(char.y0 - chars[end].y0) < 0.1 * char.size
+                and abs(char.x0 - chars[end].x0) < 0.4 * char.size
+            ):
+                end += 1
+            previous = chars[index - 1]
+            if (
+                end < len(chars)
+                and classes[index - 1] == classes[end]
+                and 0.6 * char.size <= char.y0 - chars[end].y0 <= 1.8 * char.size
+                and (
+                    _touching_text_glyphs(previous, char, max_gap=0.2)
+                    or (
+                        previous.get_text() == " "
+                        and eligible(index - 1)
+                        and previous.fontname == char.fontname
+                        and abs(previous.y0 - char.y0) < 0.1 * char.size
+                        and -0.2 * char.size <= char.x0 - previous.x1 <= 0
+                    )
+                )
+            ):
+                for space in chars[index:end]:
+                    recovered[object_id(space)] = classes[index - 1]
         if char.get_text() != "[" or classes[index] != 1 or not eligible(index):
             continue
         # A full numbered marker followed by an author-like capital is required;
@@ -2889,6 +3163,19 @@ def _recover_detector_boundary_text(
             continue
         target_class = next((cls for cls in run_classes if cls > 1), None)
         if target_class is None:
+            continue
+        if any(region_types.get(cls) == "title" for cls in run_classes):
+            # A centred second title line can begin a few pixels to the
+            # left of its detection. Reattach only the touching word edge.
+            if (
+                set(run_classes) == {1, target_class}
+                and run_classes.count(1) == 1
+                and 1 in (run_classes[0], run_classes[-1])
+                and len(word) >= 4
+            ):
+                recovered.update(
+                    (object_id(ch), target_class) for ch in chars[start:index]
+                )
             continue
         caption_kinds = {"figure_caption", "table_caption", "table_footnote"}
         if all(
@@ -4148,6 +4435,10 @@ def _should_extend_formula_run(chars: list[LTChar], candidate: LTChar) -> bool:
 
     previous = chars[-1]
     previous_value = previous.get_text()
+    if previous_value == "✉":
+        # The envelope is source artwork. Keep the entire adjacent e-mail
+        # label available to translation, even when the icon touches the e.
+        return False
     em = max(float(getattr(candidate, "size", 0.0)), float(previous.size), 1.0)
     right_edge = max(float(char.x1) for char in chars)
     gap = float(candidate.x0) - right_edge
@@ -4275,10 +4566,34 @@ def _tex_prose_quote(char: LTChar, layout_class: int) -> str | None:
     return {"``": "“", "''": "”", '""': "”"}.get(char.get_text())
 
 
-def _mark_prose_words(chars: list[LTChar]) -> None:
+def _publisher_body_fonts(chars):
+    """Find publisher-coded text fonts using repeated lowercase prose evidence.
+
+    Some AdvP fonts contain entire articles. A hexadecimal name alone does
+    not distinguish them from the publisher's symbol fonts. Never learn
+    from isolated operators, or override the dedicated symbol families.
+    """
+    samples = {}
+    for ch in chars:
+        font = _font_name(ch.fontname)
+        if not re.fullmatch(r"AdvP[0-9A-Fa-f]{4,5}", font):
+            continue
+        samples.setdefault(font, []).append(ch.get_text())
+    result = set()
+    for font, pieces in samples.items():
+        text = "".join(pieces)
+        if len(text) < 80:
+            continue
+        connectors = re.findall(r"(?:the|and|with|from|that|for|this)", text)
+        if len(set(connectors)) >= 3 and len(re.findall(r"[a-z]{4,}", text)) >= 6:
+            result.add(font)
+    return result
+
+
+def _mark_prose_words(chars: list[LTChar], body_fonts=()) -> None:
     """Keep complete text words out of adjacent mathematical glyph islands.
 
-    Computer Modern text italic is a prose font, unlike CMMI math italic.
+    Computer Modern text italic and sans bold are also used for prose.
     The historical CM catch-all protected whole theorem statements and captions.
     Identify words geometrically before segmentation; isolated italic variables,
     math operators, scripts, and symbol fonts remain on the original glyph path.
@@ -4312,17 +4627,15 @@ def _mark_prose_words(chars: list[LTChar]) -> None:
             return
         word = "".join(char.get_text() for char in run)
         lowered = word.casefold()
-        cm_italic = all(
-            re.match(r"^CM(?:TI|SL)\d", _font_name(ch.fontname)) for ch in run
-        )
+        cm_prose = all(_CM_PROSE_STYLE_RE.match(_font_name(ch.fontname)) for ch in run)
         if (
-            len(word) >= 3 or (lowered in short_words and (cm_italic or len(word) > 1))
+            len(word) >= 3 or (lowered in short_words and (cm_prose or len(word) > 1))
         ) and lowered not in _MATH_WORDS:
             run[0]._pdf2zh_prose_word_start = True
             run[0]._pdf2zh_prose_word_length = len(word)
             for char in run:
                 char._pdf2zh_prose_word = True
-                if cm_italic:
+                if cm_prose:
                     char._pdf2zh_cm_prose = True
         run.clear()
 
@@ -4331,7 +4644,7 @@ def _mark_prose_words(chars: list[LTChar]) -> None:
         font = _font_name(char.fontname)
         if (
             not value.isalpha()
-            or _MATH_FONT_RE.search(font)
+            or (_MATH_FONT_RE.search(font) and font not in body_fonts)
             or _is_non_horizontal_text_matrix(char.matrix)
             or re.search(r"(?:Mono|Code|^CMTT|^CMITT)", font, re.IGNORECASE)
         ):
@@ -4354,8 +4667,8 @@ def _mark_prose_words(chars: list[LTChar]) -> None:
     for ordered in (range(len(chars)), range(len(chars) - 1, -1, -1)):
         for index in ordered:
             char = chars[index]
-            if not re.match(
-                r"^CM(?:TI|SL)\d", _font_name(char.fontname)
+            if not _CM_PROSE_STYLE_RE.match(
+                _font_name(char.fontname)
             ) or char.get_text() not in ".,;:!?-()[]/_" + chr(39) + chr(34) + chr(96):
                 continue
             for neighbor_id in (index - 1, index + 1):
@@ -4405,8 +4718,132 @@ def _mark_prose_words(chars: list[LTChar]) -> None:
             abbreviation[0]._pdf2zh_prose_word_length = len(abbreviation)
             for char in abbreviation:
                 char._pdf2zh_prose_word = True
-                if re.match(r"^CM(?:TI|SL)\d", _font_name(char.fontname)):
+                if _CM_PROSE_STYLE_RE.match(_font_name(char.fontname)):
                     char._pdf2zh_cm_prose = True
+
+
+def _reordered_equation_chars(chars):
+    """Keep a complete inline equation together when font runs are out of order.
+
+    Scientific typesetting sometimes paints variables first and an exponent
+    last. The repeated reverse jumps and balanced arithmetic distinguish
+    this from prose after an isolated Greek letter.
+    """
+    selected = set()
+    current = []
+    for char in chain(chars, (None,)):
+        if char is not None and re.fullmatch(
+            r"[A-Za-z0-9α-ωΑ-Ω=−+()/.*\-]", char.get_text()
+        ):
+            current.append(char)
+            continue
+        if 9 <= len(current) <= 64:
+            value = "".join(c.get_text() for c in current)
+            if (
+                value.count("=") == 1
+                and value.count("(") >= 1
+                and value.count("(") == value.count(")")
+                and re.search(r"\d\.\d", value)
+                and not re.search(r"[A-Za-z]{3,}", value)
+                and re.search(r"[α-ωΑ-Ω]", value)
+            ):
+                em = max(c.size for c in current)
+                ys = [_char_baseline(c) for c in current]
+                if (
+                    em > 0
+                    and max(ys) - min(ys) <= em
+                    and sum(a.x0 - b.x0 > em for a, b in zip(current, current[1:])) >= 2
+                    and all(
+                        not _is_non_horizontal_text_matrix(c.matrix) for c in current
+                    )
+                ):
+                    selected.update(object_id(c) for c in current)
+        current.clear()
+    return selected
+
+
+def _shallow_subscript_chars(chars):
+    """Preserve a one-letter base and its slightly reduced capital subscript.
+
+    Some technical notes use 8.25 pt below a 9.75 pt baseline. Size alone
+    would also select small caps. Require a baseline drop, a touching
+    uppercase suffix and a base which is not part of a longer prose word.
+    """
+    result = set()
+    for i in range(1, len(chars)):
+        first = chars[i]
+        if not re.fullmatch(r"[A-Z]", first.get_text()):
+            continue
+        base = chars[i - 1]
+        em = float(base.size)
+        if not (
+            em > 0
+            and 0.79 * em <= first.size <= 0.90 * em
+            and re.fullmatch(r"[A-Za-z]", base.get_text())
+            and -0.1 * em <= first.x0 - base.x1 <= 0.15 * em
+            and 0.1 * em <= _char_baseline(base) - _char_baseline(first) <= 0.45 * em
+            and not _is_non_horizontal_text_matrix(base.matrix)
+            and not _is_non_horizontal_text_matrix(first.matrix)
+        ):
+            continue
+        if (
+            i >= 2
+            and chars[i - 2].get_text().isalpha()
+            and _touching_text_glyphs(chars[i - 2], base, max_gap=0.15)
+        ):
+            continue
+        result.update([object_id(base), object_id(first)])
+        for j in range(i + 1, len(chars)):
+            if not (
+                re.fullmatch(r"[A-Z0-9]", chars[j].get_text())
+                and _touching_text_glyphs(chars[j - 1], chars[j], max_gap=0.15)
+            ):
+                break
+            result.add(object_id(chars[j]))
+    return result
+
+
+def _italic_prose_blocks(chars, layout, region_types):
+    """Identify full italic abstracts/captions before grouping inline math.
+
+    A whole multi-line caption styled like an italic variable can become a
+    single protected formula. Require a semantic label, multiple prose words
+    and one consistent text region. Scripts and math glyphs stay protected.
+    """
+    groups = {}
+    height, width = layout.shape
+    for char in chars:
+        if not _is_prose_italic_font(char.fontname):
+            continue
+        x, y = int(char.x0), int(char.y0)
+        if not (0 <= x < width and 0 <= y < height):
+            continue
+        cls = int(layout[y, x])
+        if region_types.get(cls) in {"plain text", "figure_caption", "table_caption"}:
+            groups.setdefault(cls, []).append(char)
+    result = set()
+    for group in groups.values():
+        if len(group) < 28:
+            continue
+        text = _reconstruct_italic_run(group)
+        if (
+            not re.match(
+                r"^(?:Abstract\s*[:.―—–]|(?:Fig(?:ure)?\.?|Table)\s*(?:S?\d+|[IVX]+)\s*[.:])",
+                text,
+                re.IGNORECASE,
+            )
+            or len(re.findall(r"\b[a-z]{3,}\b", text)) < 3
+        ):
+            continue
+        em = float(np.median([ch.size for ch in group]))
+        result.update(
+            object_id(ch)
+            for ch in group
+            if 0.85 * em <= ch.size <= 1.15 * em
+            and re.fullmatch(r"[a-zA-Z0-9 .,;:!?%()'’/‐‑–—-]", ch.get_text())
+            and not _is_non_horizontal_text_matrix(ch.matrix)
+        )
+    return result
 
 
 def _clipped_figure_word_chars(chars, layout, detections):
@@ -4549,10 +4986,20 @@ def _abandoned_reference_entries(lines: list[list[LTChar]]) -> list[list[LTChar]
             indices.append(next_index)
             previous = cell
             text += " " + continuation
-        complete = (
-            "@" not in text
-            and re.search(r"\((?:19|20)\d{2}[a-z]?\)", text)
-            and reference_entry_score(text) >= 5
+        edited_book = re.search(
+            r",\s+in\s+[^,]{3,156},\s+edited by\s+[^()]{3,96}"
+            r"\([^()]{2,96},\s*(?:19|20)\d{2}\)\.?\s*$",
+            text,
+        )
+        complete = "@" not in text and (
+            (
+                re.search(r"\((?:19|20)\d{2}[a-z]?\)", text)
+                and reference_entry_score(text) >= 5
+            )
+            or (
+                edited_book
+                and looks_like_reference_title_prefix(text[: edited_book.start() + 1])
+            )
         )
         previous_entry = entries[-1] if entries else []
         marker = re.match(r"^\[\s*(S\s*)?(\d{1,3})\s*\]", text)
@@ -4772,6 +5219,19 @@ def _table_description_columns(lines):
     candidates = []
     for row, line in enumerate(lines):
         ordered = sorted(line, key=lambda ch: ch.x0)
+        # Long compound names can leave less than one em before a fixed
+        # atom/group label. Learn that column from the short rows where
+        # the group is clearly separated and followed by decimal readings.
+        cells = _table_line_cells(ordered)
+        if len(cells) >= 3:
+            values = [_reconstruct_italic_run(cell) for cell in cells]
+            for n, cell in enumerate(cells[:-2]):
+                if (
+                    re.fullmatch(r"[A-Z][CHODNS]*(?:\s*\d{1,2})?", values[n])
+                    and sum(bool(re.search(r"\d+\.\d+", v)) for v in values[n + 1 :])
+                    >= 2
+                ):
+                    candidates.append((row, cell[0].x0, cell[0].size))
         for index in range(1, len(ordered)):
             left, right = ordered[index - 1], ordered[index]
             em = max(left.size, right.size)
@@ -4981,6 +5441,110 @@ def _recover_supplementary_caption_lines(chars, region_types, excluded):
     return recovered
 
 
+def _algorithm_call_prose(chars):
+    """Return command and termination text around a typeset function call."""
+    procedure = [
+        c
+        for c in chars
+        if re.search(r"^CMTT|Mono|Courier", _font_name(c.fontname))
+        and c.get_text().isalpha()
+    ]
+    if len(procedure) < 3:
+        return ()
+    em = procedure[0].size
+    if em <= 0 or any(
+        abs(_char_baseline(ch) - _char_baseline(procedure[0])) > 0.25 * em
+        for ch in procedure
+    ):
+        return ()
+    left, right = min(ch.x0 for ch in procedure), max(ch.x1 for ch in procedure)
+    row = sorted(
+        (
+            c
+            for c in chars
+            if abs(_char_baseline(c) - _char_baseline(procedure[0])) <= 0.25 * em
+        ),
+        key=lambda c: c.x0,
+    )
+    opening = next(
+        (c for c in row if c.get_text() == "(" and abs(c.x0 - right) <= 0.3 * em), None
+    )
+    closing = next(
+        (c for c in reversed(row) if c.get_text() == ")" and c.x0 > right), None
+    )
+    if not opening or not closing:
+        return ()
+    before = [c for c in row if c.x0 < left - 0.1 * em]
+    after = [c for c in row if c.x0 >= closing.x1 - 0.1 * em]
+    while before and not before[0].get_text().isalpha():
+        before.pop(0)
+    if not (
+        re.fullmatch(
+            r"(?:Run|Apply|Execute|Call) [A-Za-z -]{4,70}",
+            _reconstruct_italic_run(before),
+        )
+        and re.fullmatch(
+            r"(?:until|while|unless) [a-z -]{3,65}", _reconstruct_italic_run(after)
+        )
+    ):
+        return ()
+    return before, after
+
+
+def _author_notes(lines, height):
+    """Recover complete author statements, leaving contact details and notices alone."""
+    rows = [sorted(line, key=lambda ch: ch.x0) for line in lines if line]
+    texts = [_reconstruct_italic_run(line) for line in rows]
+    for index, text in enumerate(texts):
+        if max(ch.y1 for ch in rows[index]) > 0.32 * height:
+            continue
+        if re.fullmatch(
+            r"[*†‡§#]?\s*(?:These|Both|The first) (?:two |three )?authors "
+            r"contributed equally(?: to this (?:work|study|article))?\.?",
+            text,
+            re.I,
+        ):
+            yield rows[index]
+            continue
+        funding = re.match(r"^Funding\s*:\s*[A-Z]", text)
+        manuscript = re.match(r"^Manuscript received \d", text)
+        if not funding and not manuscript:
+            continue
+        # Restrict the run to adjacent, aligned rows in a single column.
+        # A complete terminal sentence is required before exposing any row.
+        group = []
+        for j in range(index, min(len(rows), index + 9)):
+            if re.search(
+                r"@|https?://|copyright|redistribution|©|\\(?:dagger|ast)",
+                texts[j],
+                re.I,
+            ):
+                break
+            line = rows[j]
+            em = rows[index][0].size
+            if j > index and (
+                abs(line[0].x0 - rows[index][0].x0) > 3 * em
+                or not 0.6 * em
+                <= _char_baseline(rows[j - 1][0]) - _char_baseline(line[0])
+                <= 1.65 * em
+            ):
+                break
+            group.extend(line)
+            if not texts[j].endswith("."):
+                continue
+            note = " ".join(texts[index : j + 1])
+            if (
+                funding and re.search(r"\b(?:support\w*|funded|grants?)\b", note, re.I)
+            ) or (
+                manuscript
+                and re.search(
+                    r"\b(?:associate editor|editor coordinating)\b", note, re.I
+                )
+            ):
+                yield group
+                break
+
+
 def _recover_preserved_region_prose(
     chars: list[LTChar],
     layout,
@@ -5031,6 +5595,30 @@ def _recover_preserved_region_prose(
     new_class = max(region_types, default=1) + 1
     for region_id, region_chars in grouped.items():
         region = by_id[region_id]
+        if region.class_name == "abandon" and region.bounds[1] > height * 0.8:
+            # A short continuation directly above a display often resembles
+            # a running header. Require lower-case sentence grammar and a
+            # display immediately below, in the same column.
+            prose = _reconstruct_italic_run(region_chars)
+            a, bottom, c, _ = region.bounds
+            if (
+                re.fullmatch(r"[a-z][a-z ,'-]{12,100}", prose)
+                and re.search(
+                    r"\b(?:it|we|this|one)\b.+\b(?:that|as|to|by|is|be)$", prose
+                )
+                and any(
+                    eq.class_name == "isolate_formula"
+                    and 0 <= bottom - eq.bounds[3] <= 1.5 * region_chars[0].size
+                    and eq.bounds[0] < c
+                    and eq.bounds[2] > a
+                    for eq in regions
+                )
+            ):
+                region_types[new_class] = "plain text"
+                for char in region_chars:
+                    recovered[object_id(char)] = new_class
+                new_class += 1
+                continue
         if region.class_name == "figure":
             # A displayed comparison with underbraces can be detected as a
             # figure. Require a brace directly beneath each label and a math
@@ -5108,6 +5696,13 @@ def _recover_preserved_region_prose(
                     for char in island:
                         recovered[object_id(char)] = new_class
                     new_class += 1
+            # Retain other rows of a multi-line algorithm, and protect
+            # only the function call itself on a command/condition row.
+            for part in _algorithm_call_prose(region_chars):
+                region_types[new_class] = "formula_prose"
+                for ch in part:
+                    recovered[object_id(ch)] = new_class
+                new_class += 1
             continue
         if region.class_name == "table":
             for island in _formula_annotation_islands(region_chars):
@@ -5135,6 +5730,11 @@ def _recover_preserved_region_prose(
             else:
                 line.append(char)
         if region.class_name == "abandon":
+            for note in _author_notes(lines, height):
+                region_types[new_class] = "footnote"
+                for char in note:
+                    recovered[object_id(char)] = new_class
+                new_class += 1
             for entry in _abandoned_reference_entries(lines):
                 region_types[new_class] = "plain text"
                 for char in entry:
@@ -5174,7 +5774,10 @@ def _recover_preserved_region_prose(
                     len(words) < 3 and previous_footnote is None
                 ):
                     continue
-                if not re.match(r"^\d+\s*[A-Z]", text) and previous_footnote is None:
+                if (
+                    not re.match(r"^(?:\d+|\(\d{1,3}\))\s*[A-Z]", text)
+                    and previous_footnote is None
+                ):
                     # Publication/author notes use symbols; numeric scientific
                     # footnotes are the target of this recovery path.
                     number = [
@@ -5269,7 +5872,10 @@ def _recover_preserved_region_prose(
                     prior, prior_class = previous_footnote
                     gap = min(ch.y0 for ch in prior) - max(ch.y1 for ch in cell)
                     starts_number = bool(
-                        re.match(r"^\d+\s*[A-Z]", _reconstruct_italic_run(cell))
+                        re.match(
+                            r"^(?:\d+|\(\d{1,3}\))\s*[A-Z]",
+                            _reconstruct_italic_run(cell),
+                        )
                     )
                     if not starts_number and -3 <= gap <= 1.2 * max(
                         ch.size for ch in cell
@@ -5425,6 +6031,15 @@ def _formula_horizontal_geometry(chars: list[LTChar]) -> tuple[float, float]:
         return anchor_x, max(0.0, x1 - anchor_x)
     x0 = min(float(char.x0) for char in chars)
     x1 = max(float(char.x1) for char in chars)
+    # A subset font can declare zero width for the ff ligature in a
+    # subscript while the PDF renderer uses the real outline's advance.
+    # Reserve space for the painted glyph without moving it or its base.
+    for char in chars:
+        if char.x1 > char.x0 or not hasattr(char, "get_text"):
+            continue
+        text = char.get_text()
+        if text in {"ff", "fi", "fl", "ffi", "ffl"}:
+            x1 = max(x1, float(char.x0) + 0.34 * len(text) * float(char.size))
     return x0, max(0.0, x1 - x0)
 
 
@@ -5534,7 +6149,7 @@ def _is_high_confidence_prose_italic(
         return None
     line_start = visible[0]
     line_count = 1
-    for previous, current in zip(visible, visible[1:]):
+    for position, (previous, current) in enumerate(zip(visible, visible[1:]), 1):
         baseline_change = _char_baseline(previous) - _char_baseline(current)
         if abs(baseline_change) > baseline_tolerance:
             if (
@@ -5551,6 +6166,16 @@ def _is_high_confidence_prose_italic(
             continue
         gap = float(current.x0) - float(previous.x1)
         if gap > 0.60 * typical_size:
+            if (
+                allow_heading_wrap
+                and method_match
+                and gap <= 1.25 * typical_size
+                and re.fullmatch(
+                    r"\d+(?:\.\d+){1,4}\.",
+                    "".join(c.get_text() for c in visible[:position]),
+                )
+            ):
+                continue
             return None
 
     text = _reconstruct_italic_run(chars)
@@ -5651,7 +6276,8 @@ def _is_high_confidence_prose_italic(
         if word != word.lower() and word != word.capitalize():
             return None
     if (
-        len(words) == 2
+        not structural_label
+        and len(words) == 2
         and words[0][:1].isupper()
         and words[0][1:].islower()
         and words[1].islower()
@@ -5969,28 +6595,67 @@ def _collect_reference_title_italic_runs(
             ),
             len(visible),
         )
-        if first_roman < len(visible) and (
-            first_roman == 0
-            or not _reconstruct_italic_run(visible[first_roman:])
-            .lstrip()
-            .startswith("(")
+        # Some publishers use an opaque font name for the entire italic
+        # book title. A complete publisher/year imprint after the only
+        # run following a numbered byline corroborates its role. Never
+        # expose an isolated variable, journal volume or conference name.
+        if first_roman == 0 and all(
+            re.fullmatch(r"AdvP[0-9A-Fa-f]{4,5}", _font_name(ch.fontname))
+            for ch in visible
         ):
-            continue
+            imprint = re.match(
+                r"\s*\((?:Wiley|Springer|Elsevier|[A-Z][A-Za-z ]+Press),\s*"
+                r"(?:19|20)\d{2}(?:\)|\{v(\d{1,6})\})(?:,\s*Vol\.\s*\d+)?\.",
+                segment[match.end() :],
+            )
+            if (
+                imprint
+                and (
+                    imprint[1] is None
+                    or (
+                        int(imprint[1]) < len(formula_texts)
+                        and formula_texts[int(imprint[1])] == ")"
+                    )
+                )
+                and len(re.findall(r"[A-Za-z]{3,}", _reconstruct_italic_run(visible)))
+                >= 3
+            ):
+                first_roman = len(visible)
+        if first_roman < len(visible):
+            suffix = _reconstruct_italic_run(visible[first_roman:]).lstrip()
+            edition = re.fullmatch(r",\s*\d+(?:st|nd|rd|th)", suffix) and re.match(
+                r"\s+ed\.", segment[match.end() :]
+            )
+            if first_roman == 0 or not (suffix.startswith("(") or edition):
+                continue
         text = _reconstruct_italic_run(chars)
         # An italic author abbreviation is metadata, not the work's title.
         # Releasing it here makes the title extractor choose "et al" and leave
         # the actual title untranslated, particularly with tight/superscript labels.
         if re.fullmatch(r"et\s*al\.?", text.strip(), re.IGNORECASE):
             continue
+        # A title-cased work title may itself resemble a list of names.
+        # A following italic venue and complete volume/page/year fields
+        # take precedence over the heuristic author prefix.
+        rest = segment[match.end() :]
+        fields = re.match(r"\.?\s+\d{1,4},\s*\d+(?:[–-]\d+)?\s*\(\d{4}\)", rest)
+        if fields and CodexTranslator._reference_complete_metadata_tail_is_safe(
+            text + fields[0]
+        ):
+            continue
         words = re.findall(r"[^\W\d_]+", text, flags=re.UNICODE)
+        volume_subtitle = re.match(r"Volume\s+\d+\s*:\s*[A-Za-z]", text)
         if (
             not words
             or len(text) > 240
-            or re.search(
-                r"\b(?:doi|isbn|issn|arxiv|vol(?:ume)?|pages?)\b|"
-                r"(?:19|20)\d{2}|10\.\d{4,9}/",
-                text,
-                re.IGNORECASE,
+            or (
+                not volume_subtitle
+                and re.search(
+                    r"\b(?:doi|isbn|issn|arxiv|vol(?:ume)?|pages?)\b|"
+                    r"(?:19|20)\d{2}|10\.\d{4,9}/",
+                    text,
+                    re.IGNORECASE,
+                )
             )
         ):
             continue
@@ -6316,10 +6981,29 @@ def _tag_translatable_italic_formulas(
 
 def _join_reference_title_styles(text: str) -> str:
     block = r"\[\[PDF2ZH_ITALIC_\d+_BEGIN\]\].*?\[\[PDF2ZH_ITALIC_\d+_END\]\]"
+    # A Roman edition suffix may share the final italic PDF run. Return
+    # it to the metadata outside the translatable style boundaries.
+    text = re.sub(
+        r"(,\s*\d+(?:st|nd|rd|th))(\[\[PDF2ZH_ITALIC_\d+_END\]\])(?=\s+ed\.)",
+        r"\2\1",
+        text,
+    )
+    text = re.sub(
+        r"(\[\[PDF2ZH_ITALIC_\d+_END\]\]),\s*(\[\[PDF2ZH_ITALIC_\d+_BEGIN\]\])"
+        r"(?=Volume\s+\d+\s*:\s*[A-Za-z])",
+        r",\1\2",
+        text,
+    )
 
     def join(match: re.Match[str]) -> str:
         value = match.group(0)
         formula_id = re.search(r"ITALIC_(\d+)_BEGIN", value).group(1)
+        value = re.sub(
+            r"(?<=[a-z])-\[\[PDF2ZH_ITALIC_\d+_END\]\]\s*"
+            r"\[\[PDF2ZH_ITALIC_\d+_BEGIN\]\](?=[a-z])",
+            "",
+            value,
+        )
         content = re.sub(
             r"\[\[PDF2ZH_ITALIC_\d+_END\]\]\s*\[\[PDF2ZH_ITALIC_\d+_BEGIN\]\]",
             " ",
@@ -7617,6 +8301,7 @@ class TranslateConverter(PDFConverterEx):
             source_language=getattr(self.translator, "lang_in", ""),
             target_language=getattr(self.translator, "lang_out", ""),
         )
+        author_cells = table_author_cells(sstk, pstk, formula_texts)
         plans = []
         for segment_index, (text, paragraph) in enumerate(
             zip(sstk, pstk, strict=True)
@@ -7636,7 +8321,7 @@ class TranslateConverter(PDFConverterEx):
                 page_index=paragraph.page_id,
                 body_text_at_top=getattr(paragraph, "body_text_at_top", False),
             )
-            if segment_index in already_english:
+            if segment_index in already_english or segment_index in author_cells:
                 plans.append(SegmentPlan(source, (SegmentPart(ROLE_PRESERVE, text),)))
                 continue
             if (
@@ -7720,6 +8405,10 @@ class TranslateConverter(PDFConverterEx):
                             )
                         )
                 elif part.role == ROLE_REFERENCE:
+                    spelling = getattr(self, "source_spelling", None)
+                    if spelling and spelling.identifies_quoted_product(part.text):
+                        part_results[plan_index][part_index] = part.text
+                        continue
                     reference_text, _ = _tag_translatable_italic_formulas(
                         part.text,
                         reference_title_italic_candidates or {},
@@ -8254,7 +8943,7 @@ class TranslateConverter(PDFConverterEx):
                 if re.match(self.vfont, font):
                     return True
             else:
-                if _MATH_FONT_RE.search(font) or re.match(              # latex 字体
+                if (_MATH_FONT_RE.search(font) and font not in body_fonts) or re.match(              # latex 字体
                     r"(CM(?!R|BX|B\d|CSC)[^R]|MS.M|XY|MT|BL|RM|EU|LA|RS|LINE|LCIRCLE|TeX-|rsfs|txsy|wasy|stmary|.*Mono|.*Code|.*Ital|.*Sym|.*Math)",
                     font,
                 ):
@@ -8271,7 +8960,8 @@ class TranslateConverter(PDFConverterEx):
                         unicodedata.category(char[0])
                         in ["Lm", "Mn", "Sk", "Sm", "Zl", "Zp", "Zs", "Co"]   # 包括必须保留原字形的私用码位
                         or ord(char[0]) in range(0x370, 0x400)          # 希腊字母
-                        or char in "〈〉⟨⟩"  # preserve expectation-value delimiters
+                        or char in "〈〉⟨⟩⌊⌋⌈⌉✉"  # keep the source font for rare delimiters and mail icons
+                        or char in "¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞"  # retain the source fraction glyph
                     )
                 ):
                     return True
@@ -8279,7 +8969,19 @@ class TranslateConverter(PDFConverterEx):
 
         ############################################################
         # A. 原文档解析
-        _mark_prose_words([child for child in ltpage if isinstance(child, LTChar)])
+        text_glyphs = [child for child in ltpage if isinstance(child, LTChar)]
+        body_fonts = _publisher_body_fonts(text_glyphs)
+        _mark_prose_words(text_glyphs, body_fonts)
+        shallow_scripts = (
+            _shallow_subscript_chars(text_glyphs) | _reordered_equation_chars(text_glyphs)
+            if not self.vfont and not self.vchar
+            else set()
+        )
+        italic_prose_chars = (
+            _italic_prose_blocks(text_glyphs, self.layout[ltpage.pageid], region_types)
+            if not self.vfont and not self.vchar
+            else set()
+        )
         split_header_chars = _split_running_header_chars(
             [child for child in ltpage if isinstance(child, LTChar)],
             self.layout[ltpage.pageid],
@@ -8291,7 +8993,18 @@ class TranslateConverter(PDFConverterEx):
             getattr(self, "layout_detections", {}).get(ltpage.pageid, ()),
         )
         code_chars = code_block_chars(ltpage)
+        for x0, y0, x1, y1 in getattr(self, "source_listings", {}).get(ltpage.pageid, ()):
+            code_chars.update(
+                ch for ch in text_glyphs
+                if x0 <= (ch.x0 + ch.x1) / 2 <= x1 and y0 <= (ch.y0 + ch.y1) / 2 <= y1
+            )
         identity_chars = orcid_list_chars(ltpage) | author_byline_chars(ltpage)
+        for x0, y0, x1, y1 in getattr(self, "source_bylines", {}).get(ltpage.pageid, ()):
+            identity_chars.update(
+                char for char in ltpage if isinstance(char, LTChar)
+                and x0 <= (char.x0 + char.x1) / 2 <= x1
+                and y0 <= (char.y0 + char.y1) / 2 <= y1
+            )
         recovered_region_classes = _recover_preserved_region_prose(
             [child for child in ltpage if isinstance(child, LTChar)],
             self.layout[ltpage.pageid],
@@ -8332,6 +9045,10 @@ class TranslateConverter(PDFConverterEx):
             vflag,
         )
         excluded_chars = {object_id(char) for char in code_chars | identity_chars}
+        excluded_chars.update(
+            i for i, cls in recovered_region_classes.items()
+            if region_types.get(cls) == "formula_prose"
+        )
         display_layout = detect_display_math(
             [child for child in ltpage if isinstance(child, LTChar) and object_id(child) not in excluded_chars],
             [child for child in ltpage if isinstance(child, LTLine)],
@@ -8476,9 +9193,11 @@ class TranslateConverter(PDFConverterEx):
                 if (                                                                                        # 判定当前字符是否属于公式
                     cls == 0                                                                                # 1. 类别为保留区域
                     or getattr(child, "_pdf2zh_scan_fragment", False)
+                    or object_id(child) in shallow_scripts
                     or object_id(child) in footnote_operators
                     or (cls == xt_cls and len(sstk[-1].strip()) > 1 and child.size < pstk[-1].size * 0.79)  # 2. 角标字体，有 0.76 的角标和 0.799 的大写，这里用 0.79 取中，同时考虑首字母放大的情况
                     or (vflag(child.fontname, quote or child.get_text())
+                        and object_id(child) not in italic_prose_chars
                         and not (not self.vfont and getattr(child, "_pdf2zh_cm_prose", False)))                                              # 3. 公式字体
                     or _is_non_horizontal_text_matrix(child.matrix)                                      # 4. 旋转文字
                     or _has_reversed_text_matrix(child.matrix)
@@ -8488,6 +9207,7 @@ class TranslateConverter(PDFConverterEx):
                     not cur_v
                     and vstk
                     and cls == xt_cls
+                    and object_id(child) not in italic_prose_chars
                     and not (
                         actual_cls == int(xt_cls)
                         and any(
@@ -8831,7 +9551,7 @@ class TranslateConverter(PDFConverterEx):
         _merge_encoded_formula_gaps(sstk, var, varp, pstk, paragraph_text_chars, varl)
         _release_formula_case_explanations(sstk, var, varp, pstk, paragraph_text_chars)
         if not self.vfont and not self.vchar:
-            _release_reference_number_labels(sstk, var, varl, varp, pstk, paragraph_text_chars)
+            _release_reference_number_labels(sstk, var, varl, varp, pstk, paragraph_text_chars, body_fonts)
             while _merge_adjacent_reference_tail_lines(sstk,var,varp,pstk,paragraph_text_chars):
                 pass
             _release_tex_accented_prose_words(sstk, var, varp, pstk, paragraph_text_chars)
@@ -9141,6 +9861,18 @@ class TranslateConverter(PDFConverterEx):
             height: float = pstk[id].y1 - pstk[id].y0   # 段落高度
             size: float = pstk[id].size                 # 段落字体大小
             brk: bool = pstk[id].brk                    # 段落换行标记
+            postal = getattr(pstk[id], "postal_row", False)
+            publication_dates = pstk[id].region_kind == "publication_dates"
+            if postal:
+                # A centered two-line address can become a single line in
+                # Chinese. Allow the width of the verified address block
+                # before scaling an individual short row.
+                peers = [p for p in pstk if getattr(p, "postal_row", False)]
+                x0 = x = min(p.x0 for p in peers)
+                x1 = max(p.x1 for p in peers)
+                brk = height >= 1.8 * size
+            elif publication_dates:
+                brk = False
             cstk: str = ""                              # 当前文字栈
             fcur: str = None                            # 当前字体 ID
             lidx = 0                                    # 记录换行次数
@@ -9428,7 +10160,8 @@ class TranslateConverter(PDFConverterEx):
             line_height = vertical_fit.line_height
             render_scale = vertical_fit.render_scale
             if not brk and (
-                scanned_paragraph or pstk[id].region_kind in {"formula_annotation", "formula_prose", "formula_definition"}
+                scanned_paragraph or postal or publication_dates
+                or pstk[id].region_kind in {"formula_annotation", "formula_prose", "formula_definition"}
             ):
                 render_scale = min(
                     render_scale,
@@ -9467,6 +10200,9 @@ class TranslateConverter(PDFConverterEx):
             first_line_origin = _paragraph_first_line_origin(id, source_sstk, pstk)
 
             def render_x(vals):
+                if (postal or publication_dates) and lidx == 0:
+                    margin = max(0, x1 - x0 - (target_right - x0) * render_scale) / 2
+                    return x0 + margin + (vals["x"] - x0) * render_scale
                 origin = first_line_origin if vals["lidx"] == 0 else x0
                 return origin + (vals["x"] - origin) * render_scale
 

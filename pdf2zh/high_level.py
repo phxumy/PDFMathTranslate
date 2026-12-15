@@ -30,6 +30,9 @@ from pdf2zh.config import ConfigManager
 from pdf2zh.converter import TranslateConverter
 from pdf2zh.doclayout import OnnxModel
 from pdf2zh.font_cmap import prepare_pdf_text_font
+from pdf2zh.identity_layout import front_matter_rows, marked_byline_rects
+from pdf2zh.code_blocks import source_listing_rects
+from pdf2zh.source_font import restore_scientific_symbol_maps
 from pdf2zh.link_annotations import (
     restore_imported_named_links,
     restore_imported_uri_links,
@@ -203,13 +206,27 @@ def _recover_source_text_rows(detections, page, height, width):
     """Recover exact institutional rows and explicitly labelled supplement titles."""
     from pdf2zh.translation_policy import looks_like_affiliation
 
-    lines = [
-        line
-        for block in page.get_text("dict")["blocks"]
-        for line in block.get("lines", [])
-    ]
+    blocks = page.get_text("dict")["blocks"]
+    lines = [line for block in blocks for line in block.get("lines", [])]
     recovered = list(detections)
     sx, sy = width / page.rect.width, height / page.rect.height
+    if getattr(page, "number", None) == 0 and not getattr(page, "rotation", 0):
+        for kind, (left, top, right, bottom) in front_matter_rows(
+            blocks, page.rect.height
+        ):
+            recovered.append(
+                _LayoutDetection(
+                    max((d.value for d in recovered), default=1) + 1,
+                    kind,
+                    (
+                        max(0, int(left * sx) - 1),
+                        max(0, int(height - bottom * sy) - 1),
+                        min(width - 1, int(right * sx) + 1),
+                        min(height - 1, int(height - top * sy) + 1),
+                    ),
+                    1.0,
+                )
+            )
     text_of = lambda line: "".join(
         span.get("text", "") for span in line["spans"]
     ).strip()
@@ -220,6 +237,43 @@ def _recover_source_text_rows(detections, page, height, width):
         left, top, right, bottom = line["bbox"]
         kind = None
         if (
+            len(line["spans"]) == 1
+            and re.fullmatch(r"[A-Z]", text)
+            and ((line["spans"][0].get("color") or 0) & 0xFFFFFF) == 0xFFFFFF
+            and any(
+                text_of(other) in {"*", "●"}
+                and other["bbox"][0] <= left <= right <= other["bbox"][2]
+                and other["bbox"][1] <= top <= bottom <= other["bbox"][3]
+                for other in lines
+            )
+        ):
+            # The white initial inside the inline publisher badge is artwork.
+            # Its neighboring caption still belongs to the translator.
+            kind = "publisher_identity"
+        elif (
+            getattr(page, "number", None) in (0, 1)
+            and re.match(r"^Key\s*words\s*:", text, re.I)
+            and text.count(",") >= 3
+            and not text.endswith((",", ";", "-"))
+        ):
+            # A detector may see only the middle of a one-line keyword
+            # list, splitting even a single word into separately painted
+            # fragments. Keep the complete row at its original anchor.
+            kind = "publisher_text"
+        elif (
+            top < page.rect.height * 0.2
+            and re.fullmatch(r"(?:Here,? )?[Ww]e [A-Za-z][A-Za-z, '’\-]{14,134}:", text)
+            and any(
+                0 < other["bbox"][1] - bottom <= 4 * (bottom - top)
+                and abs(other["bbox"][0] - left) < bottom - top
+                and re.match(r"^\(?1[.)]", text_of(other))
+                for other in lines
+            )
+        ):
+            # A list introduction at the top margin is body text even if
+            # the detector assigns the short sentence to a running header.
+            kind = "publisher_text"
+        elif (
             getattr(page, "number", None) == 0
             and top < page.rect.height * 0.45
             and re.match(
@@ -728,7 +782,9 @@ def _build_layout_mask(
     for detection in detections:
         if detection.class_name in {
             "publisher_text",
+            "publication_dates",
             "source_affiliation",
+            "postal_affiliation",
             "source_heading",
         }:
             _paint_layout_region(
@@ -1024,6 +1080,10 @@ def translate_patch(
     device.source_uri_links = _collect_source_uri_links(doc_zh)
     device.source_closed_box_strokes = {}
     device.source_orcid_badges = {}
+    device.source_listings = {}
+    device.source_bylines = {
+        n: marked_byline_rects(doc_zh[n]) for n in range(min(2, len(doc_zh)))
+    }
     device.cancellation_event = cancellation_event
     device.translator.cancellation_event = cancellation_event
 
@@ -1066,6 +1126,7 @@ def translate_patch(
                 for page_xref in device.take_completed_page_xrefs():
                     _check_translation_cancelled(cancellation_event)
                     page_number = page_numbers_by_xref[page_xref]
+                    device.scan_backgrounds.pop(page_number - 1, None)
                     tracker.page_completed(page_number)
                     progress.update()
                     if callback:
@@ -1168,6 +1229,9 @@ def translate_patch(
                     device.source_orcid_badges[page.pageno] = (
                         _collect_orcid_badge_bounds(doc_zh[page.pageno])
                     )
+                    device.source_listings[page.pageno] = source_listing_rects(
+                        doc_zh[page.pageno]
+                    )
                 # 新建一个 xref 存放新指令流
                 page.page_xref = doc_zh.get_new_xref()
                 doc_zh.update_object(page.page_xref, "<<>>")
@@ -1257,6 +1321,28 @@ def translate_stream(
             raise ValueError("--ultrafast requires fast mode")
         from pdf2zh.precise import translate_precise
 
+        def repair_pages(numbers):
+            # Retain the user's provider, model, cache, concurrency and
+            # cancellation event. Only the flagged pages need a second layout.
+            return translate_stream(
+                stream,
+                pages=numbers,
+                lang_in=lang_in,
+                lang_out=lang_out,
+                service=service,
+                thread=thread,
+                vfont=vfont,
+                vchar=vchar,
+                cancellation_event=cancellation_event,
+                model=model if model is not None else OnnxModel.from_pretrained(),
+                envs=envs,
+                prompt=prompt,
+                skip_subset_fonts=skip_subset_fonts,
+                ignore_cache=ignore_cache,
+                mode="fast",
+                **kwarg,
+            )[0]
+
         return translate_precise(
             stream,
             pages,
@@ -1272,6 +1358,7 @@ def translate_stream(
             skip_subset_fonts,
             cancellation_event,
             progress_callback,
+            repair_pages,
         )
     if mode != "fast":
         raise ValueError(f"Unknown translation mode: {mode}")
@@ -1286,6 +1373,7 @@ def translate_stream(
     doc_en = doc_zh = None
     try:
         doc_en = Document(stream=stream)
+        restore_scientific_symbol_maps(doc_en, _selected_page_numbers(doc_en, pages))
         _progress_tracker = TranslationProgressTracker(
             len(_selected_page_numbers(doc_en, pages)), progress_callback
         )

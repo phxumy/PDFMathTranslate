@@ -77,7 +77,10 @@ def detect_scan_background(page: Any, rgb_image: np.ndarray) -> ScanBackground |
             (a, 0.0, 0.0, d, e, page.rect.height - f - d),
             page.rect.width,
             page.rect.height,
-            rgb_image,
+            # samples_mv is borrowed from a PyMuPDF Pixmap. Reading flow
+            # renders this scan only after the next page has replaced that
+            # pixmap. Own just the detected scan's pixels until then.
+            rgb_image.copy(),
         )
     return None
 

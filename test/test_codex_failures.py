@@ -38,6 +38,36 @@ def stub():
 
 
 class CodexTypedFailureTests(unittest.TestCase):
+    def test_slow_local_probe_retries_only_the_timed_out_command(self):
+        translator = stub()
+        translator.codex_runtime = SimpleNamespace(
+            command=lambda *args: ["codex", *args],
+            subprocess_kwargs=lambda: {},
+        )
+        timeout = subprocess.TimeoutExpired("private path", 5)
+        help_result = subprocess.CompletedProcess(["codex"], 0, "help", "")
+        with mock.patch.object(
+            mod.subprocess, "run", side_effect=[timeout, help_result]
+        ) as run:
+            self.assertIs(
+                translator._run_probe_command(["exec", "--help"]), help_result
+            )
+            self.assertEqual([c.kwargs["timeout"] for c in run.call_args_list], [5, 20])
+            self.assertTrue(
+                all(
+                    c.args[0] == ["codex", "exec", "--help"] for c in run.call_args_list
+                )
+            )
+        with mock.patch.object(mod.subprocess, "run", side_effect=timeout) as run:
+            with self.assertRaises(CodexTimeoutError) as caught:
+                translator._run_probe_command(["--version"])
+            self.assertNotIn("private path", str(caught.exception))
+            self.assertEqual(run.call_count, 2)
+        failed = subprocess.CompletedProcess(["codex"], 1, "", "unsupported flag")
+        with mock.patch.object(mod.subprocess, "run", return_value=failed) as run:
+            self.assertIs(translator._run_probe_command(["exec", "--help"]), failed)
+            run.assert_called_once()
+
     def test_usage_limit_with_typographic_apostrophe_is_not_retried(self):
         failure = codex_cli_error(
             1,

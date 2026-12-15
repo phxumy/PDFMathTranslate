@@ -113,6 +113,16 @@ def _canonical_hyphenated(value: str) -> str:
 class SourceSpellingIndex:
     contexts: frozenset[tuple[str, str]] = frozenset()
     hyphenated_words: frozenset[str] = frozenset()
+    cited_identifiers: frozenset[tuple[str, str]] = frozenset()
+
+    def identifies_quoted_product(self, entry: str) -> bool:
+        """A one-word title needs the same citation and a branded spelling."""
+        match = re.fullmatch(
+            r'\s*\[(\d+)\]\s+[^“”"\n]+[“"]([A-Za-z][A-Za-z0-9]+)[”"]'
+            r"\s*\((?:19|20)\d{2}\)[.,\s]*",
+            entry,
+        )
+        return bool(match and (match[1], match[2].casefold()) in self.cited_identifiers)
 
     @classmethod
     def from_lines(
@@ -122,8 +132,15 @@ class SourceSpellingIndex:
 
         contexts = set()
         hyphenated_words = set()
+        identifiers = set()
         for line in lines:
             line = unicodedata.normalize("NFC", line)
+            for mention in re.finditer(
+                r"\b([A-Za-z][A-Za-z0-9]{3,})\s*\[(\d+)\]", line
+            ):
+                name = mention[1]
+                if not name.isupper() and any(char.isupper() for char in name[1:]):
+                    identifiers.add((mention[2], name.casefold()))
             for word in _WORD.finditer(line):
                 value = word.group()
                 if not _touches_combining_mark(line, word.start(), word.end()) and any(
@@ -135,7 +152,9 @@ class SourceSpellingIndex:
             for previous, value in zip(components, components[1:]):
                 if _proper_component(previous) and _proper_component(value):
                     contexts.add((previous.casefold(), value.casefold()))
-        return cls(frozenset(contexts), frozenset(hyphenated_words))
+        return cls(
+            frozenset(contexts), frozenset(hyphenated_words), frozenset(identifiers)
+        )
 
 
 def _document_blocks(document) -> Iterable[tuple[str, ...]]:

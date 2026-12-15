@@ -76,8 +76,91 @@ def _lines(chars: list[LTChar]) -> list[list[LTChar]]:
     return [sorted(line, key=lambda item: item.x0) for line in lines]
 
 
+def _column_contents(ltpage: LTPage) -> list[TocEntry]:
+    """Recognize two columns without dotted leaders, only below an explicit heading.
+
+    LaTeX may print the first right-hand label beside CONTENTS. Look for
+    independent, rising page-number columns and repeated section markers.
+    This excludes numbered lists, captions and unrelated numeric tables.
+    """
+    middle = ltpage.width / 2
+    columns = [[], []]
+    for char in ltpage:
+        if (
+            isinstance(char, LTChar)
+            and char.matrix[0] != 0
+            and not char.get_text().isspace()
+        ):
+            columns[int((char.x0 + char.x1) / 2 >= middle)].append(char)
+    left, right = map(_lines, columns)
+    heading = next((line for line in left if _HEADING.fullmatch(_text(line))), None)
+    if heading is None:
+        return []
+    top = median(c.y0 for c in heading) + median(c.size for c in heading) * 0.5
+    entries = []
+    previous = 0
+    for lines, edge_min in ((left, 0.36), (right, 0.86)):
+        rows = [
+            line
+            for line in lines
+            if line is not heading and median(c.y0 for c in line) <= top
+        ]
+        ends = [
+            line[-1].x1
+            for line in rows
+            if line[-1].x1 > edge_min * ltpage.width and line[-1].get_text().isdigit()
+        ]
+        if len(ends) < 5:
+            return []
+        edge = median(ends)
+        pending = []
+        column = []
+        for row in rows:
+            size = median(c.size for c in row)
+            if abs(row[-1].x1 - edge) > size * 0.35 or not row[-1].get_text().isdigit():
+                pending.extend(row)
+                continue
+            start = len(row) - 1
+            while (
+                start > 0
+                and row[start - 1].get_text().isdigit()
+                and row[start].x0 - row[start - 1].x1 < size * 0.18
+            ):
+                start -= 1
+            label, number = pending + row[:start], row[start:]
+            pending = []
+            if (
+                not label
+                or not re.fullmatch(r"[0-9]{1,4}", _text(number))
+                or int(_text(number)) < previous
+                or (start and number[0].x0 - row[start - 1].x1 < size * 0.35)
+            ):
+                return []
+            previous = int(_text(number))
+            column.append(
+                TocEntry(
+                    label,
+                    [],
+                    number,
+                    min(c.x0 for c in label),
+                    number[0].x0 - size * 0.7,
+                    min(c.y0 for c in label + number),
+                    max(c.y1 for c in label + number),
+                    edge,
+                )
+            )
+        numbered = sum(
+            bool(re.match(r"(?:[IVXLCDM]+|[A-Z]|\d+)\.", _text(item.chars)))
+            for item in column
+        )
+        if len(column) < 5 or numbered < len(column) * 0.6:
+            return []
+        entries.extend(column)
+    return entries
+
+
 def detect_toc_layout(ltpage: LTPage) -> TocLayout:
-    """Require repeated aligned dotted leaders, then recover whole entries.
+    """Recover aligned contents rows, including multi-line entries.
 
     A single dotted sentence/equation is deliberately insufficient.  Multiple
     wrapped lines belong to one entry until its right-aligned destination page;
@@ -91,6 +174,10 @@ def detect_toc_layout(ltpage: LTPage) -> TocLayout:
     matches = [(i, _LEADERS.search(_text(line))) for i, line in enumerate(lines)]
     matches = [(i, match) for i, match in matches if match is not None]
     if len(matches) < 3:
+        if not matches and any(
+            "contents" in t.casefold() or "目录" in t for t in texts
+        ):
+            return _layout(_column_contents(ltpage))
         return empty
     edge = median(lines[i][-1].x1 for i, _ in matches)
     matches = [(i, match) for i, match in matches if abs(lines[i][-1].x1 - edge) <= 12]
@@ -183,6 +270,10 @@ def detect_toc_layout(ltpage: LTPage) -> TocLayout:
         )
     # Trailing unfinished entries on a following page stay in ordinary text;
     # complete entries above them still retain their own rows.
+    return _layout(entries)
+
+
+def _layout(entries: list[TocEntry]) -> TocLayout:
     return TocLayout(
         entries,
         {

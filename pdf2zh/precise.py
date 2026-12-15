@@ -2,6 +2,7 @@
 
 from asyncio import CancelledError
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from contextvars import copy_context
 import json
 import logging
@@ -13,18 +14,43 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
-from time import monotonic
+from time import monotonic, sleep
 
 from filelock import FileLock
 
 from pdf2zh import openai_access
 from pdf2zh.converter import create_translation_service
+from pdf2zh.precise_output import finish_precise_outputs, pages_to_repair
+from pdf2zh.precise_source import PreciseSource
+from pdf2zh.source_font import restore_scientific_symbol_maps
 from pdf2zh.translation_history import safe_error
 from pdf2zh.translation_progress import TranslationProgressTracker
 
 logger = logging.getLogger(__name__)
 _PACKAGES = ["pdf2zh-next==2.10.2", "babeldoc==0.7.1"]
 _HIDDEN = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+
+@contextmanager
+def _work_folder():
+    """Allow Windows helpers to release input.pdf without masking a job error."""
+    folder = TemporaryDirectory(prefix="pdf2zh-precise-")
+    try:
+        yield folder.name
+    finally:
+        pending_error = sys.exc_info()[0] is not None
+        for attempt in range(6):
+            try:
+                folder.cleanup()
+                break
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 32 and attempt < 5:
+                    sleep(0.1 * (attempt + 1))
+                    continue
+                if not pending_error:
+                    raise
+                logger.warning("Precise 临时文件清理失败：%s", safe_error(exc))
+                break
 
 
 def precise_python():
@@ -83,7 +109,7 @@ def precise_python():
     return python
 
 
-def _run_job(python, job, translator, tracker, caller_cancelled, stopped):
+def _run_job(python, job, translator, tracker, caller_cancelled, stopped, source=None):
     worker = Path(__file__).with_name("precise_worker.py")
     events = Queue()
     with subprocess.Popen(
@@ -116,15 +142,19 @@ def _run_job(python, job, translator, tracker, caller_cancelled, stopped):
                     [{"role": "user", "content": event["text"]}],
                     translator.options,
                 )
+            elif source is not None:
+                text = source.translate(translator, event["text"])
+                source.record(event["text"], text)
             else:
                 text = translator.translate(event["text"])
-            return {"id": event["id"], "text": text}
+            return text
 
         def send(message):
             process.stdin.write(json.dumps(message, ensure_ascii=True) + "\n")
             process.stdin.flush()
 
         pool = ThreadPoolExecutor(max_workers=job["workers"])
+        in_flight = {}
         thread = Thread(target=read_events, daemon=True)
         result = None
         exit_deadline = None
@@ -144,12 +174,33 @@ def _run_job(python, job, translator, tracker, caller_cancelled, stopped):
                 if kind in ("translate", "llm"):
                     if kind == "llm" and not job["llm"]:
                         raise RuntimeError("Unexpected LLM request from Precise")
+                    # Coalesce only identical, unstyled plain text in the
+                    # current document. Formula numbers can be local to a
+                    # paragraph and LLM instructions have their own context.
+                    key = (
+                        event["text"]
+                        if source is not None
+                        and kind == "translate"
+                        and not job["ignore_cache"]
+                        and "{v" not in event["text"]
+                        else event["id"]
+                    )
+                    if key in in_flight:
+                        in_flight[key].append(event["id"])
+                        continue
+                    in_flight[key] = [event["id"]]
                     future = pool.submit(copy_context().run, translate_part, event)
                     future.add_done_callback(
-                        lambda f: events.put({"type": "reply", "future": f})
+                        lambda f, k=key: events.put(
+                            {"type": "reply", "future": f, "key": k}
+                        )
                     )
+                elif kind == "plan" and source is not None:
+                    source.plan(event["texts"])
                 elif kind == "reply":
-                    send(event["future"].result())
+                    text = event["future"].result()
+                    for request_id in in_flight.pop(event["key"]):
+                        send({"id": request_id, "text": text})
                 elif kind == "progress":
                     value = max(0, min(100, float(event["percent"] or 0)))
                     tracker.emit(f"Precise · {event['stage']} · {value:.0f}%")
@@ -201,6 +252,7 @@ def translate_precise(
     skip_subset_fonts,
     cancellation_event,
     progress_callback,
+    repair_pages=None,
 ):
     from pymupdf import Document
 
@@ -210,6 +262,13 @@ def translate_precise(
         selected = sorted(set(pages)) if pages else list(range(len(source)))
         if not selected or selected[0] < 0 or selected[-1] >= len(source):
             raise ValueError("Precise 页码超出 PDF 范围。")
+        if restore_scientific_symbol_maps(source, selected):
+            stream = source.tobytes()
+        evidence = (
+            PreciseSource(source, selected)
+            if service.split(":", 1)[0] == "codex" and not prompt
+            else None
+        )
     tracker = TranslationProgressTracker(len(selected), progress_callback)
     tracker.emit("preparing")
     python = precise_python()
@@ -223,7 +282,9 @@ def translate_precise(
     translator.cancellation_event = stopped
     if hasattr(translator, "set_concurrency"):
         translator.set_concurrency(workers)
-    with TemporaryDirectory(prefix="pdf2zh-precise-") as temp:
+        if translator.name == "codex":
+            workers = max(1, int(translator.max_concurrency))
+    with _work_folder() as temp:
         folder = Path(temp).resolve()
         input_pdf = folder / "input.pdf"
         input_pdf.write_bytes(stream)
@@ -235,13 +296,18 @@ def translate_precise(
             lang_in=lang_in,
             lang_out=lang_out,
             ignore_cache=bool(ignore_cache),
+            plan_columns=bool(
+                evidence and evidence.boundaries and lang_in.lower().startswith("en")
+            ),
             vfont=vfont or None,
             vchar=vchar or None,
             skip_subset_fonts=bool(skip_subset_fonts),
             llm=translator.name in ("openai", "openailiked", "azure-openai")
             and not prompt,
         )
-        result = _run_job(python, job, translator, tracker, cancellation_event, stopped)
+        result = _run_job(
+            python, job, translator, tracker, cancellation_event, stopped, evidence
+        )
         paths = [Path(result[k]).resolve() for k in ("mono", "dual")]
         if paths[0] == paths[1] or not all(
             p.parent == folder
@@ -252,6 +318,26 @@ def translate_precise(
         ):
             raise RuntimeError("Precise 返回了无效的输出文件。")
         outputs = tuple(p.read_bytes() for p in paths)
+        issues = (
+            pages_to_repair(stream, outputs[0], selected)
+            if evidence and repair_pages and lang_out.lower().startswith("zh")
+            else {}
+        )
+        alternative = None
+        if issues:
+            details = "、".join(
+                f"{i+1}（{'、'.join(sorted(problems))}）"
+                for i, problems in issues.items()
+            )
+            tracker.emit(f"Precise · 使用 Fast 复核并重排异常页 {details}")
+            alternative = repair_pages(list(issues))
+        outputs = finish_precise_outputs(
+            stream,
+            outputs,
+            evidence.translations if evidence else {},
+            alternative,
+            issues,
+        )
         for data in outputs:
             with Document(stream=data) as doc:
                 if not doc.is_pdf or not len(doc):
