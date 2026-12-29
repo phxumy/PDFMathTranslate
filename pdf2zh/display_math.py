@@ -19,6 +19,118 @@ class DisplayMathLayout:
     regions: list[tuple[float, float, float, float]] = field(default_factory=list)
 
 
+def matrix_display_rows(blocks):
+    """Separate a large TeX matrix and its explanatory lines in page space.
+
+    The source dictionary uses top-left coordinates. A table detector can
+    mistake aligned zeros and exponent subscripts for ordinary table cells.
+    Require paired, assembled delimiters and three rows of numeric entries.
+    """
+    rows = [
+        line
+        for block in blocks
+        for line in block.get("lines", ())
+        if line.get("dir", (1, 0)) == (1, 0) and line.get("spans") and "bbox" in line
+    ]
+    delimiters = {"\uf8eb\uf8ec\uf8ed": "\uf8f6\uf8f7\uf8f8", "⎛⎜⎝": "⎞⎟⎠"}
+    pieces = "".join(delimiters) + "".join(delimiters.values())
+    columns = {}
+    for line in rows:
+        for span in line["spans"]:
+            glyph = span.get("text", "").strip()
+            if len(glyph) != 1 or glyph not in pieces or not span.get("size"):
+                continue
+            if ord(glyph) >= 0xF800 and "CMEX" not in span.get("font", "").upper():
+                continue
+            x, y = span.get("origin", line["bbox"][:2])
+            columns.setdefault(round(x, 1), []).append((y, glyph, span))
+    if len(columns) < 2:
+        return
+
+    def text(line):
+        return "".join(s.get("text", "") for s in line["spans"]).strip()
+
+    sides = {}
+    for x, column in columns.items():
+        column.sort(key=lambda part: part[0])
+        sequence = "".join(part[1] for part in column)
+        for key in (*delimiters, *delimiters.values()):
+            for match in re.finditer(key[0] + key[1] + "{3,}" + key[2], sequence):
+                sides.setdefault(key, []).append(
+                    (x, column[match.start() : match.end()])
+                )
+    for left_key, right_key in delimiters.items():
+        for x, left in sides.get(left_key, ()):
+            em = left[0][2]["size"]
+            ys = [row[0] for row in left]
+            if not 3 * em <= ys[-1] - ys[0] <= 40 * em:
+                continue
+            if any(not 0.25 * em <= b - a <= 2 * em for a, b in zip(ys, ys[1:])):
+                continue
+            pairs = [
+                (r, right)
+                for r, right in sides.get(right_key, ())
+                if r - x >= 5 * em
+                and len(right) == len(left)
+                and all(
+                    abs(y - row[0]) < 0.2 * em and abs(em - row[2]["size"]) < 0.1 * em
+                    for y, row in zip(ys, right)
+                )
+            ]
+            if len(pairs) != 1:
+                continue
+            r, right = pairs[0]
+            top, bottom = ys[0] - 0.5 * em, ys[-1] + 1.8 * em
+            zeros = [
+                line["bbox"]
+                for line in rows
+                if x < line["bbox"][0] < r
+                and top <= line["bbox"][1] < bottom
+                and text(line) == "0"
+            ]
+            if len(zeros) < 6 or len({round(box[1] / em) for box in zeros}) < 3:
+                continue
+            yield "source_matrix", (x, top, r + em, bottom)
+            for line in rows:
+                _, y0, _, y1 = line["bbox"]
+                label = text(line)
+                if len(re.findall(r"\b[a-z]{3,}\b", label)) < 4:
+                    continue
+                if (
+                    0 < top - y1 < 3.5 * em
+                    and re.search(r"\b(?:is|are|by|as|gives?)\s*:?$", label)
+                ) or (
+                    -0.4 * em <= y0 - bottom <= 2 * em
+                    and re.match(r"(?:[Ww]here|[Hh]ere)\s", label)
+                ):
+                    yield "publisher_text", line["bbox"]
+            # A one-word lead-in can precede a stack of definitions. Keep
+            # the right-hand sides in place, including long numeric indices.
+            for block in blocks:
+                lines = block.get("lines", ())
+                if not lines or "bbox" not in block or "bbox" not in lines[0]:
+                    continue
+                if not (
+                    -0.3 * em <= block["bbox"][1] - bottom <= 2 * em
+                    and text(lines[0]).lower() == "where"
+                    and all(row.get("dir", (1, 0)) == (1, 0) for row in lines)
+                ):
+                    continue
+                definitions = " ".join(
+                    span.get("text", "")
+                    for line in lines[1:]
+                    for span in line["spans"]
+                    if span.get("size", em) >= 0.85 * em
+                )
+                if (
+                    definitions.count("=") >= 3
+                    and re.search(r"[α-ωΑ-Ω]", definitions)
+                    and not re.search(r"\b[a-zA-Z]{4,}\b", definitions)
+                ):
+                    yield "source_matrix", block["bbox"]
+                    yield "publisher_text", lines[0]["bbox"]
+
+
 def _text(char):
     return char.get_text().strip()
 
@@ -81,6 +193,23 @@ def _is_label(word):
     )
 
 
+def _is_script_word(word, words):
+    """A reduced subscript or superscript beside a variable labels that variable."""
+    first = word[0]
+    for base in words:
+        if len(base) != 1 or not _text(base[0]).isalpha():
+            continue
+        atom = base[0]
+        em = float(atom.size)
+        if (
+            0 < first.size <= 0.82 * em
+            and -0.1 * em <= first.x0 - atom.x1 <= 0.25 * em
+            and 0.12 * em <= abs(atom.matrix[5] - first.matrix[5]) <= 0.65 * em
+        ):
+            return True
+    return False
+
+
 def _fraction_side(chars):
     if any(re.search(r"[0-9%α-ωΑ-Ω∑∏√]", _text(c)) for c in chars):
         return True
@@ -102,7 +231,9 @@ def _on_fraction_row(word, fraction_rules):
 
 def _annotation_groups(chars, fraction_rules):
     words = _words(chars)
-    labels = [word for word in words if _is_label(word)]
+    labels = [
+        word for word in words if _is_label(word) and not _is_script_word(word, words)
+    ]
     # A long word inside a fraction can be one mathematical identifier
     # ("proteinconc"), even when drawn in an ordinary italic text font. Release
     # only multiword explanatory phrases there; a standalone relation label
@@ -249,7 +380,12 @@ def detect_display_math(chars, lines=(), filled_rules=(), *, detections=()):
         if not relations:
             continue
         first_relation = min(c.x0 for c in relations)
-        labels = [word for word in _words(group) if _is_label(word)]
+        words = _words(group)
+        labels = [
+            word
+            for word in words
+            if _is_label(word) and not _is_script_word(word, words)
+        ]
         # Ordinary running text beside an inline fraction is not a display.
         # Explanatory labels may occupy either fraction row or the left side
         # of its relation, but never trail the mathematical right-hand side.

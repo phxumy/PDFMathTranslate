@@ -38,6 +38,22 @@ def test_gap_repair_still_rejects_missing_reference_or_copied_formula():
         )
 
 
+def test_result_verb_can_follow_the_function_in_the_same_clause_only():
+    translator = translator_stub()
+    source = "A table can be obtained from the result of a {v0} function."
+    ctx = [{"placeholder": "{v0}", "unicode_formula": "make_table()"}]
+    translator._run_batch_translation = lambda *args, **kwargs: ["从该", "函数。"]
+    for tail, valid in [
+        ("函数的结果中获得表格。", True),
+        ("函数的结果中。", False),
+        ("函数。可从其他位置获得表格。", False),
+        ("函数的结果中获得{v0}表格。", False),
+    ]:
+        translator._run_formula_prose_gap_repair = lambda *args: ["从该", tail]
+        result = translator._retry_contextual_item_by_prose_spans(source, ctx)
+        assert (result is not None) is valid
+
+
 def test_gap_prompt_marks_full_paragraph_read_only_and_requests_only_gaps():
     translator = translator_stub()
     translator.batch_output_schema = {}

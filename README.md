@@ -58,6 +58,10 @@ Quick start:
 3. Upload a PDF, choose languages and pages, then click **Translate**.
 4. Under **关于与更新**, use **检查更新** and **下载并安装更新** for future releases. Your account, settings and translation cache are retained.
 
+### New in v1.9.11-codex.7.9
+
+The desktop translator keeps fraction bars, roots, accents, inline images and multi-pass equations with their original symbols. It also handles more multi-column paragraph breaks, author affiliations and reference titles. Additional checks flag missing mathematical operators, changed measurements and broken links. The Windows installer upgrades the bundled [Codex CLI to 0.180.0](https://github.com/openai/codex/releases/tag/rust-v0.180.0). See [release notes](packaging/RELEASE_NOTES.md) and [current model IDs](#codex-models).
+
 ### New in v1.9.11-codex.7.8
 
 The Windows installer upgrades the bundled Codex CLI from 0.171.0 to [0.177.4](https://github.com/openai/codex/releases/tag/rust-v0.177.4). Keep `CODEX_BIN` set to `codex` to use it. A custom executable path still takes precedence. The update also includes the .7.7 fixes below.
@@ -121,7 +125,7 @@ The Windows installer bundles Codex CLI 0.171.0. The standard PDF engine adds bo
 - Remaining time uses a rolling range from actually completed pages, excludes the first cold-start sample and waits for sufficient observations. Font processing and final PDF writing are shown as a separate stage.
 - A Windows EXE installer and explicit in-app GitHub updates, with size and SHA-256 verification before installation. Translation must finish or be cancelled before updating.
 
-The release includes the official stable **Codex CLI 0.177.4** so a separate
+The release includes the official stable **Codex CLI 0.180.0** so a separate
 Python or Codex installation is unnecessary. It does **not** include an account,
 subscription, free quota, login credentials, API keys, user PDFs, or translation
 caches. The desktop interface is bound to `127.0.0.1`, but text is sent to the
@@ -129,13 +133,13 @@ translation provider you select; Codex requests are sent to OpenAI according to
 the account that signs in. See the [official OpenAI Codex CLI documentation](https://developers.openai.com/codex/cli)
 for account and sign-in details.
 
-### Codex fields and model IDs (checked October 28, 2026)
+### Codex fields and model IDs (checked December 29, 2026)
 
-These field rules apply to desktop releases codex.5 through codex.7.5. The program passes an explicit model ID unchanged to `codex exec --model`; it has no model-name allowlist or automatic model substitution.
+These settings apply to the Codex service in desktop release `v1.9.11-codex.7.9`. The program passes an explicit model ID unchanged to `codex exec --model`; it has no model-name allowlist or automatic model substitution.
 
 Starting with codex.7.2, the bundled CLI uses independent credentials under `%USERPROFILE%\.config\PDFMathTranslate\codex`, including when `CODEX_BIN` explicitly points to the bundled executable. Login, logout, account/model queries, and translation all use this scope; inherited OpenAI credentials are not reused. Upgrading requires signing in once, without copying or modifying personal Codex credentials. An external CLI selected by the user retains its existing `CODEX_HOME` and credential store. The account panel displays email, plan, quota remaining percentages and reset times from the official account RPCs when available. Failed queries show unavailable, and API-key billing balances are not supplied by this interface. Separate sign-ins do not create extra account quota.
 
-Codex.7.3 upgrades the bundled CLI to 0.166.0 and adds **取消下载** during update downloads. Cancelling prevents installer launch, removes the unfinished download, and restores the retry controls. The existing independent login from codex.7.2 is retained.
+Use **取消下载** to stop an update download. Cancelling prevents installer launch, removes the unfinished download, and restores the retry controls. The existing independent login from codex.7.2 is retained.
 
 | Field | Behavior |
 | --- | --- |
@@ -145,26 +149,24 @@ Codex.7.3 upgrades the bundled CLI to 0.166.0 and adds **取消下载** during u
 | `CODEX_REASONING_EFFORT` | Defaults to `low`, including an empty field. It explicitly overrides the CLI/profile reasoning default. The backend accepts `none`, `low`, `medium`, `high`, `xhigh`, and `max`, but not `ultra`. |
 | `CODEX_TIMEOUT` | Defaults to 120 seconds. Increasing it cannot resolve an HTTP 400 model rejection. |
 
-| Model | Exact ID |
-| --- | --- |
-| GPT-6 Luna | `gpt-6-luna` |
-| GPT-6.1 Sol | `gpt-6.1-sol` |
-| GPT-6.1 Terra | `gpt-6.1-terra` |
-| GPT-6 Sol | `gpt-6-sol` |
-| GPT-6 Astra | `gpt-6-astra` |
-| Previous-generation GPT-5.6 Sol / Terra / Luna | `gpt-5.6-sol` / `gpt-5.6-terra` / `gpt-5.6-luna` |
+<a id="codex-models"></a>
 
-GPT-6 Luna is an official Codex model and supports reasoning through `max`. Use the full hyphenated ID, not `gpt6luna` or `luna`. See the [Luna model specification](https://developers.openai.com/api/docs/models/gpt-6-luna) and [Codex model availability](https://learn.chatgpt.com/docs/models). GPT-6 Astra does not support explicit `none`.
+#### Codex model IDs
 
-GPT-6.1 Terra can be entered as `gpt-6.1-terra`; it is also present in the local official CLI 0.163.0 model catalog checked on October 28. The [Terra API specification](https://developers.openai.com/api/docs/models/gpt-6.1-terra) lists `none`, `low`, `medium`, `high`, `xhigh`, and `max`. Codex picker choices can differ: use the selected CLI's returned model/effort metadata. This translation backend currently supports efforts through `max`, so an `ultra` option advertised by a Codex catalog is not yet accepted here.
+Choose a model under **模型与服务设置** or enter the exact ID in `CODEX_MODEL`. These IDs were checked against the [official Codex model guide](https://learn.chatgpt.com/docs/models) and the bundled CLI 0.180.0 catalog on December 29, 2026.
 
-Starting with codex.7, the model and effort fields are editable dropdowns. They load the selected CLI's catalog at startup or when selecting Codex; the refresh button reloads it. Choosing a catalog model updates the effort options, while custom model IDs remain editable. A failed refresh preserves current values. The official [`model/list` app-server RPC](https://learn.chatgpt.com/docs/app-server) supplies IDs, display names, supported efforts and defaults. Its catalog may be cached or bundled and does not prove inference access; see [account model catalogs](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference).
+| Model | Exact ID | Typical use |
+| --- | --- | --- |
+| GPT-6 Luna | `gpt-6-luna` | Repeated translation and extraction |
+| GPT-6.2 Sol | `gpt-6.2-sol` | General writing and technical translation |
+| GPT-6.3 Astra | `gpt-6.3-astra` | Complex reasoning over technical material |
+| GPT-6.1 Terra | `gpt-6.1-terra` | Writing and editing |
 
-**codex.5.4 bundles official stable CLI 0.163.0; keep `CODEX_BIN=codex` to use it.** Earlier codex.5.3 installers bundle 0.145.0. The [official September 23 changelog](https://learn.chatgpt.com/docs/changelog) records the Sol/Luna catalog addition in CLI 0.156.1. A local comparison on October 18 found that 0.145.0 rejected `gpt-6-luna` + `max` with HTTP 400, while official stable 0.163.0 translated a short text successfully with the same account and settings. This identifies the older CLI as a compatibility issue in that environment, rather than proving Luna or Max unavailable in general. The compatibility comparison uses a short request; PDF and queue checks are described in the release notes.
+Other model IDs in the catalog include `gpt-6.2-astra`, `gpt-6.1-sol`, `gpt-6-astra` and `gpt-6-sol`. If migrating a saved profile, see [OpenAI’s model retirement guidance](https://learn.chatgpt.com/docs/models) for GPT-5.6 Sol and Terra.
 
-On codex.5.3 or earlier, upgrade the application to codex.5.4 or point `CODEX_BIN` to a current official CLI. Updating the CLI on `PATH` alone does not override the bundled executable. Check account/workspace access if the current CLI still rejects the request. `RetryError` is a retry wrapper, not the underlying reason. Starting with codex.5.4, structured model/access rejections stop immediately with their original message.
+For Luna with Max reasoning, enter `gpt-6-luna` in `CODEX_MODEL` and `max` in `CODEX_REASONING_EFFORT`. Fast mode is a separate control. The translator accepts efforts through `max` and filters out unsupported options such as `ultra` and `persistent`.
 
-For ChatGPT sign-in, the old `gpt-5.4` / `gpt-5.4-mini`, Spark, and `gpt-5.5` entries have retired; consult the linked Codex guide instead of relying on an old local catalog. API-key availability and billing follow separate rules. The **ChatGPT chat** service uses its web model picker, not these CLI IDs.
+Use **刷新模型与推理强度** to reload the selected CLI’s [model/list catalog](https://learn.chatgpt.com/docs/app-server). The catalog can include cached or older models. Sign-in, plan and workspace access determine which requests succeed. If a model is rejected, check the actual CLI version, the exact model ID and account access. Leave `CODEX_BIN` at `codex` for the bundled version. The ChatGPT chat provider uses its own web model picker.
 
 PDF scientific paper translation and bilingual comparison.
 

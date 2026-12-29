@@ -14,6 +14,9 @@ import re
 import sys
 import unicodedata
 from collections import Counter, defaultdict
+from functools import lru_cache
+from io import BytesIO
+from math import isfinite
 from pathlib import Path
 
 import pymupdf
@@ -22,7 +25,30 @@ _INTERNAL = re.compile(
     r"\[\[PDF2ZH_|\{\{?\s*v\s*\d+\s*\}\}?|\(cid:\d+\)", re.IGNORECASE
 )
 _CJK = re.compile(r"[\u3400-\u9fff]")
+_OTHER_PROSE = re.compile(
+    r"[Ѐ-ӿ]{2,}|[ぁ-ゖァ-ヺ]{2,}|[가-힣]{2,}|[א-ת]{2,}|[ء-ي]{2,}|[ก-๎]{2,}|[ऀ-ॿ]{2,}"
+)
+
+
+def _unexpected_prose_count(source, target):
+    """Check mixed pages even if other paragraphs contain many Chinese glyphs."""
+    original = {s.casefold() for s in _OTHER_PROSE.findall(source)}
+    return sum(
+        len(s) for s in _OTHER_PROSE.findall(target) if s.casefold() not in original
+    )
+
+
 _ENGLISH_RUN = re.compile(r"(?<![A-Za-z])(?:[a-z]{2,}[\s,;:.-]+){6,}[a-z]{2,}\b")
+_MATH_FUNCTION = re.compile(
+    r"(?<![A-Za-z])(Tr|exp|ln|log|sin|cos|tan)\s*(?=[(\[{（［])"
+)
+
+
+def _missing_math_functions(source, target):
+    """Report missing named operators, independent of paragraph reordering."""
+    src = Counter(_MATH_FUNCTION.findall(source))
+    dst = Counter(_MATH_FUNCTION.findall(target))
+    return dict(src - dst)
 
 
 def _digest(path):
@@ -35,6 +61,24 @@ def _digest(path):
 
 def _compact(text):
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text))
+
+
+def _dotted_reference_numbers(text):
+    """Separate bibliography labels from a wrapped volume/page/DOI tail."""
+    for candidate in re.finditer(r"(?m)^[ \t]*(\d{1,4})\.[ \t]+(?=[^\s\d])", text):
+        # A line ending in "2018; 18:" can push the article number and
+        # DOI to the next baseline. Keep the strict sequence requirement
+        # for every other label, including entries consisting only of URLs.
+        if re.match(
+            r"https?://(?:dx\.)?doi\.org/10\.\d{4,9}/\S+",
+            text[candidate.end() : candidate.end() + 180],
+            re.I,
+        ) and re.search(
+            r"\b(?:19|20)\d\d;\s*\d{1,5}(?:\s*\(\d+\))?:[ \t]*\r?\n$",
+            text[max(0, candidate.start() - 70) : candidate.start()],
+        ):
+            continue
+        yield int(candidate[1])
 
 
 def _decimal_positions(page, box):
@@ -69,6 +113,40 @@ def _text(page, clip=None):
 
 def _uri_count(page):
     return Counter(link["uri"] for link in page.get_links() if link.get("uri"))
+
+
+def _link_shapes(page, expected_side=None):
+    """Compare hit areas, URI actions, and the language of internal targets."""
+    links = Counter()
+    named = None
+    for link in page.get_links():
+        index = link.get("page", -1)
+        # Explicit /FitR destinations may be reported as one-based strings.
+        if isinstance(index, str):
+            index = int(index) - 1 if index.isdecimal() else -1
+        if not isinstance(index, int):
+            index = -1
+        name = link.get("nameddest")
+        if index < 0 and name and link.get("kind") == pymupdf.LINK_NAMED:
+            if named is None:
+                named = page.parent.resolve_names()
+            if name not in named:
+                # MuPDF can expose the same UTF-8 name as Latin-1 in
+                # get_links() and as Unicode in the document name tree.
+                try:
+                    decoded = name.encode("latin-1").decode("utf-8")
+                except UnicodeError:
+                    decoded = None
+                if decoded in named:
+                    name = decoded
+            target = named.get(name, {}).get("page")
+            if isinstance(target, int) and 0 <= target < len(page.parent):
+                index = target
+        if expected_side is not None and index >= 0:
+            index = 2 * index + expected_side
+        box = tuple(round(x, 2) for x in link["from"])
+        links[(link.get("uri"), index, box, name if index < 0 else None)] += 1
+    return links
 
 
 def _text_anchors(page, rule):
@@ -141,14 +219,74 @@ def _check_positions(case, src, dst, detail, failed):
             failed.append([number, "shifted names near ORCID", len(expected), missing])
 
 
+def _cff_ink_metrics(page, name, glyph_id):
+    """Return outline bounds and advance in em units for an embedded CFF glyph.
+
+    Some publishers encode a radical as a Latin letter and set its baseline
+    above the radicand. A generic text box then extends into the previous
+    line even though the actual outline sits almost entirely below the origin.
+    """
+    if glyph_id < 0 or not name:
+        return None
+    refs = {
+        row[0]
+        for row in page.get_fonts()
+        if row[1] == "cff" and row[3].split("+")[-1] == name
+    }
+    if len(refs) != 1:
+        return None
+    try:
+        from fontTools.cffLib import CFFFontSet
+        from fontTools.pens.boundsPen import BoundsPen
+
+        data = page.parent.extract_font(refs.pop())[3]
+        cff = CFFFontSet()
+        cff.decompile(BytesIO(data), None)
+        font = cff[0]
+        a, b, c, d, tx, ty = font.FontMatrix
+        if b or c or tx or ty or a <= 0 or d <= 0 or hasattr(font, "ROS"):
+            return None
+        char = font.CharStrings[font.charset[glyph_id]]
+        pen = BoundsPen(None)
+        char.draw(pen)
+        left, bottom, right, top = pen.bounds
+        result = (left * a, -top * d, right * a, -bottom * d, char.width * a)
+        if all(map(isfinite, result)) and left < right and bottom < top:
+            return result
+    except Exception:
+        # Optional refinement only. Unreadable or unsupported fonts must
+        # retain the original conservative collision test.
+        return None
+    return None
+
+
+def _painted_box(box, glyph, metrics):
+    if glyph is None:
+        return box
+    name, gid, size, (x, y) = glyph
+    outline = metrics(name, gid)
+    if outline is None:
+        return box
+    left, top, right, bottom, advance = outline
+    if abs(advance * size - (box[2] - box[0])) > size * 0.04:
+        return box
+    return x + size * left, y + size * top, x + size * right, y + size * bottom
+
+
 def _prose_collisions(page):
     """Check painted text, excluding ornament, math and bounding-box-only contacts."""
+
+    @lru_cache(maxsize=256)
+    def metrics(name, gid):
+        return _cff_ink_metrics(page, name, gid)
+
     cells = defaultdict(list)
     count = 0
     for run in page.get_texttrace():
         if run["type"] not in {0, 1} or run["size"] < 4:
             continue
-        for code, _, origin, box in run["chars"]:
+        horizontal = run["dir"] == (1, 0) and not run["wmode"] and run["type"] == 0
+        for code, gid, origin, box in run["chars"]:
             cjk = 0x3400 <= code <= 0x9FFF or 0xF900 <= code <= 0xFAFF
             if not (
                 cjk
@@ -159,22 +297,34 @@ def _prose_collisions(page):
             x, top, right, bottom = box
             if x >= right or top >= bottom:
                 continue
+            glyph = (
+                (run["font"], gid, run["size"], origin)
+                if horizontal and not cjk
+                else None
+            )
             buckets = {
                 (int(u // 10), int(v // 10)) for u in (x, right) for v in (top, bottom)
             }
             overlap = False
             for bucket in buckets:
-                for asian, other_code, pt, (x1, y1, x2, y2) in cells[bucket]:
+                for asian, other_code, pt, other_box, other_glyph in cells[bucket]:
                     if not (asian or cjk) or (pt == origin and code == other_code):
                         continue
+                    x1, y1, x2, y2 = other_box
                     if min(right, x2) - max(x, x1) > 0.46 * min(
                         right - x, x2 - x1
                     ) and min(bottom, y2) - max(top, y1) > 0.55 * min(
                         bottom - top, y2 - y1
                     ):
+                        a = _painted_box(box, glyph, metrics)
+                        b = _painted_box(other_box, other_glyph, metrics)
+                        if min(a[2], b[2]) <= max(a[0], b[0]) or min(a[3], b[3]) <= max(
+                            a[1], b[1]
+                        ):
+                            continue
                         overlap = True
                         break
-                cells[bucket].append((cjk, code, origin, box))
+                cells[bucket].append((cjk, code, origin, box, glyph))
             count += int(overlap)
     return count
 
@@ -262,6 +412,13 @@ def check_case(case, folder):
             for side, ((page, clip), single, text) in enumerate(
                 zip(pair, (src, dst), (a, b))
             ):
+                if not side_by_side and case.get("check_link_pairs"):
+                    expected = _link_shapes(single, side)
+                    actual = _link_shapes(page)
+                    if expected != actual:
+                        failed.append(
+                            [number, "dual link positions or destinations differ", side]
+                        )
                 equivalent = _compact(_text(page, clip)) == _compact(text)
                 text_match.append(equivalent)
                 same_image = _page_image(page, clip=clip) == _page_image(single)
@@ -286,7 +443,22 @@ def check_case(case, folder):
             if _uri_count(src).keys() - _uri_count(dst).keys():
                 review.append([number, "check external links"])
             chinese = len(_CJK.findall(unicodedata.normalize("NFKC", b)))
+            missing_functions = _missing_math_functions(a, b)
+            if missing_functions:
+                review.append(
+                    [number, "check missing math functions", missing_functions]
+                )
             english_runs = len(_ENGLISH_RUN.findall(b))
+            if str(case.get("target", "zh")).lower().startswith("zh"):
+                unexpected = _unexpected_prose_count(a, b)
+                if unexpected >= 18:
+                    failed.append(
+                        [number, "unexpected language in Chinese output", unexpected]
+                    )
+                elif unexpected >= 6:
+                    review.append(
+                        [number, "check script of translated words", unexpected]
+                    )
             if case.get("target", "zh") == "zh" and english_runs:
                 review.append([number, "long English passages", english_runs])
             if (
@@ -378,7 +550,15 @@ def check_case(case, folder):
             first, last = rule["reference_range"]
             if not 1 <= first <= last <= 9999:
                 raise ValueError("Invalid reference range")
-            if rule.get("numbering") == "leading":
+            if rule.get("numbering") == "dotted":
+                text = "\n".join(target_lines[i - 1] for i in numbers)
+                labels = list(_dotted_reference_numbers(text))
+                sequence = [int(n) for n in labels if first <= int(n) <= last]
+                if sequence != list(range(first, last + 1)):
+                    failed.append(
+                        [numbers, "dotted references out of sequence", sequence]
+                    )
+            elif rule.get("numbering") == "leading":
                 # Some publishers raise the unbracketed number before the
                 # first author's name. A TeX accent may be unmapped.
                 text = "\n".join(target_lines[i - 1] for i in numbers)

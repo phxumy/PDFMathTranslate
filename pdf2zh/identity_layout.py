@@ -43,6 +43,9 @@ def is_marked_byline(text: str) -> bool:
     if len(text) > 4000:
         return False
     normalized = _byline_classification_text(text)
+    # A raised letter after the last affiliation number links the author
+    # to an e-mail footnote. Keep it in the source artwork.
+    normalized = re.sub(r"(?<=\d),[a-z]\)(?=\s*$)", "", normalized)
     # Publisher badges may be unencoded private-use glyphs between an
     # affiliation number and "and". Classify a copy and keep the source art.
     normalized = re.sub(r"[\ue000-\uf8ff]", " ", normalized)
@@ -106,6 +109,13 @@ def _linked_byline(text, bounds, badges):
     if len(text) > 4000 or looks_like_affiliation(text):
         return False
     names = _byline_classification_text(text)
+    if re.fullmatch(
+        r"\s*(?:[A-Z]\.\s*){1,4}[A-ZÀ-Þ][\w’'-]{1,40}\s*ID\s*[*†‡]?\s*",
+        names,
+    ):
+        # A single initialled author can end in the white ID letters
+        # inside an actual ORCID icon. The nearby target is essential.
+        return True
     if not re.search(r"[,;&]|\band\b", names) or len(re.findall(r"\b[A-Z]", names)) < 3:
         return False
     particles = {"and", "van", "von", "der", "den", "del", "dos", "das", "the"}
@@ -130,11 +140,81 @@ def marked_byline_rects(page):
         if rect is not None and 0 < rect.width <= 24 and 0 < rect.height <= 24:
             badges.append(((rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2))
     blocks = page.get_text("blocks", flags=0)
+    correspondents = set()
+    for block in blocks:
+        contact = re.fullmatch(
+            r"Correspondence(?: to)?:\s*([^()@\n]{3,100})\s*"
+            r"\([\w.+-]+@[\w.-]+\.\w+\)\.?",
+            block[4].strip(),
+            re.I,
+        )
+        if contact:
+            correspondents.add(" ".join(contact[1].split()))
     for index, (x0, top, x1, bottom, text, *_) in enumerate(blocks):
-        if top < height * 0.04 or bottom > height * 0.55:
+        if top < height * 0.04:
+            continue
+        if bottom > height * 0.55:
+            # News & Views can put a second byline below the final column.
+            # Require its own ORCID link and the immediately following address.
+            if (
+                index + 1 < len(blocks)
+                and -2 <= blocks[index + 1][1] - bottom <= 0.04 * height
+                and abs(blocks[index + 1][0] - x0) <= 3
+                and looks_like_affiliation(
+                    re.sub(r"^\s*\d{1,2}(?=[A-Z])", "", blocks[index + 1][4])
+                )
+                and _linked_byline(text, (x0, top, x1, bottom), badges)
+            ):
+                result.append((x0, height - bottom, x1, height - top))
             continue
         if (
             is_marked_byline(text)
+            or (
+                0 < index < len(blocks) - 1
+                and top < height * 0.37
+                and 0 < bottom - top < height * 0.032
+                and 0 <= top - blocks[index - 1][3] < height * 0.04
+                and 0 <= blocks[index + 1][1] - bottom < height * 0.04
+                and all(
+                    abs(row[0] + row[2] - x0 - x1) < 5
+                    and row[2] - row[0] > 1.4 * (x1 - x0)
+                    for row in (blocks[index - 1], blocks[index + 1])
+                )
+                and re.fullmatch(
+                    r"[A-ZÀ-Þ][\w'’\-]{1,35} (?:[A-Z]\. ){1,3}[A-ZÀ-Þ][\w'’\-]{1,40}",
+                    text.strip(),
+                )
+                and looks_like_affiliation(blocks[index + 1][4])
+            )
+            or (
+                0 < index < len(blocks) - 1
+                and page.number == 0
+                and top < height * 0.35
+                and 0 < bottom - top <= 0.025 * height
+                and 0 < top - blocks[index - 1][3] <= 0.07 * height
+                and abs(blocks[index - 1][0] + blocks[index - 1][2] - x0 - x1) <= 4
+                and blocks[index - 1][2] - blocks[index - 1][0] > 1.4 * (x1 - x0)
+                and 0 <= blocks[index + 1][1] - bottom <= 0.07 * height
+                and re.search(
+                    r"\b(?:translation of|translated (?:by|from)|originally published)\b",
+                    blocks[index + 1][4][:160],
+                    re.I,
+                )
+                and 2 <= len(text.split()) <= 5
+                and all(
+                    _STRICT_BYLINE_NAME_TOKEN_RE.fullmatch(word)
+                    for word in _byline_classification_text(text).split()
+                )
+            )
+            or (
+                index + 1 < len(blocks)
+                and -2 <= blocks[index + 1][1] - bottom <= 0.04 * height
+                and looks_like_affiliation(blocks[index + 1][4])
+                and (
+                    _initialled_author_row(text)
+                    or " ".join(text.split()) in correspondents
+                )
+            )
             or _linked_byline(text, (x0, top, x1, bottom), badges)
             or (
                 index
@@ -163,6 +243,183 @@ def marked_byline_rects(page):
     return tuple(result)
 
 
+def _initialled_author_row(text):
+    """Unnumbered personal names immediately above an institution."""
+    names = re.split(
+        r",\s*(?:and\s+)?|\s+and\s+", _byline_classification_text(text.strip())
+    )
+    return (
+        2 <= len(names) <= 20
+        and len(re.findall(r"\b[A-Z]\.", text)) >= 2
+        and all(
+            re.fullmatch(
+                r"[A-Z][A-Za-z'’-]+\s+(?:[A-Z]\.\s*){0,3}"
+                r"(?:(?:de|del|van|von|der)\s+){0,2}[A-Z][A-Za-z'’-]+",
+                name,
+            )
+            for name in names
+        )
+    )
+
+
+def email_byline_rows(blocks):
+    """Match author/email pairs across a publisher's front-matter directory.
+
+    Require several independent, aligned pairs. Two title-case words alone
+    cannot distinguish a name from a section heading or an institution.
+    """
+    pairs = []
+    for block, contacts in zip(blocks, blocks[1:]):
+        people = block.get("lines", ())
+        after = contacts.get("lines", ())
+        if not (3 <= len(people) <= 32 and 1 <= len(after) <= 5):
+            continue
+        mail = after[-1]
+        address = "".join(s["text"] for s in mail["spans"]).strip()
+        # TeX often groups the local parts of several addresses in
+        # braces. The number of accounts must match the physical names.
+        grouped = re.fullmatch(r"\{\s*([\w+., -]+)\s*\}@[\w.-]+\.[a-zA-Z]{2,}", address)
+        if not grouped or len(grouped[1].split(",")) != len(people):
+            continue
+        names = [
+            _byline_classification_text("".join(s["text"] for s in row["spans"]))
+            for row in people
+        ]
+        if not all(
+            2 <= len(n.split()) <= 5
+            and not looks_like_affiliation(n)
+            and all(_STRICT_BYLINE_NAME_TOKEN_RE.fullmatch(w) for w in n.split())
+            for n in names
+        ):
+            continue
+        if (
+            all(row.get("dir", (1, 0)) == (1, 0) for row in (*people, mail))
+            and len({round(row["bbox"][0]) for row in people}) >= 2
+            and 0 <= mail["bbox"][1] - max(row["bbox"][3] for row in people) <= 82
+        ):
+            for person in people:
+                yield "publisher_identity", person["bbox"]
+            yield "publisher_identity", mail["bbox"]
+    for block in blocks:
+        lines = block.get("lines", ())
+        for i, (left, right) in enumerate(zip(lines, lines[1:])):
+            if not left["spans"] or not right["spans"]:
+                continue
+            email = "".join(s.get("text", "") for s in right["spans"]).strip()
+            if not re.fullmatch(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", email):
+                continue
+            name = " ".join(
+                _byline_classification_text(
+                    "".join(s.get("text", "") for s in left["spans"])
+                ).split()
+            )
+            words = name.split()
+            if (
+                not 2 <= len(words) <= 7
+                or not all(_STRICT_BYLINE_NAME_TOKEN_RE.fullmatch(w) for w in words)
+                or looks_like_affiliation(name)
+            ):
+                continue
+            a, b = left["spans"][0], right["spans"][0]
+            size = a.get("size", 0)
+            if (
+                not size
+                or not a.get("origin")
+                or not b.get("origin")
+                or any(row.get("dir", (1, 0)) != (1, 0) for row in (left, right))
+                or right["bbox"][0] < left["bbox"][2] + size
+                or abs(a["origin"][1] - b["origin"][1]) > 0.25 * size
+            ):
+                continue
+            pairs.append((left, right, lines[i + 2 :], size))
+    for left, right, following, size in pairs:
+        if not any(
+            other is not left
+            and abs(other["bbox"][0] - left["bbox"][0]) < size
+            and abs(mail["bbox"][2] - right["bbox"][2]) < size
+            and abs(other["bbox"][1] - left["bbox"][1]) > 0.8 * size
+            for other, mail, _, _ in pairs
+        ):
+            continue
+        yield "publisher_identity", left["bbox"]
+        yield "publisher_identity", right["bbox"]
+        address = []
+        for line in following:
+            if (
+                abs(line["bbox"][0] - left["bbox"][0]) > size
+                or line.get("dir", (1, 0)) != (1, 0)
+                or not line["spans"]
+                or not all(
+                    re.search("italic|oblique", span.get("font", ""), re.I)
+                    for span in line["spans"]
+                )
+            ):
+                break
+            address.append(line)
+        if 2 <= len(address) <= 6:
+            text = " ".join(s.get("text", "") for row in address for s in row["spans"])
+            if not re.search(r"[=<>@]|https?://", text) and (
+                looks_like_affiliation(text)
+                or re.search(r"\b(?:\d{4,6}|\d{2} \d{3})\b", text)
+            ):
+                yield "contact_affiliation", (
+                    min(row["bbox"][0] for row in address),
+                    address[0]["bbox"][1],
+                    max(row["bbox"][2] for row in address),
+                    address[-1]["bbox"][3],
+                )
+
+
+def institutional_byline_rows(blocks, page_height):
+    """Pair bold author names with centered institution lines across columns."""
+    names = []
+    affiliations = []
+    for block in blocks:
+        for row in block.get("lines", ()):
+            if not row.get("spans") or row.get("dir", (1, 0)) != (1, 0):
+                continue
+            x0, top, x1, bottom = row["bbox"]
+            if not (0.06 * page_height < top < 0.57 * page_height):
+                continue
+            text = "".join(s.get("text", "") for s in row["spans"]).strip()
+            if "@" in text or len(text) > 90:
+                continue
+            first = row["spans"][0]
+            size = first.get("size", 0)
+            if not size:
+                continue
+            if re.search(r"\b(?:University|College|Polytechnic|Institute)\b", text):
+                affiliations.append((row["bbox"], size))
+            elif (
+                (first.get("flags", 0) & 16 or "bold" in first.get("font", "").lower())
+                and 2 <= len(text.split()) <= 6
+                and all(
+                    _STRICT_BYLINE_NAME_TOKEN_RE.fullmatch(w)
+                    for w in _byline_classification_text(text).split()
+                )
+            ):
+                names.append((row["bbox"], size))
+    pairs = []
+    for box, size in names:
+        matches = [
+            address
+            for address, em in affiliations
+            if 0.62 * size <= em < 0.98 * size
+            and -0.2 * size <= address[1] - box[3] <= size
+            and abs(address[0] + address[2] - box[0] - box[2]) <= 1.6 * size
+        ]
+        if len(matches) == 1:
+            pairs.append((box, matches[0], size))
+    for name, address, size in pairs:
+        if any(
+            abs(other[1] - name[1]) < 0.25 * size
+            and (other[2] + size < name[0] or name[2] + size < other[0])
+            for other, _, _ in pairs
+        ):
+            yield "publisher_identity", name
+            yield "centered_affiliation", address
+
+
 def front_matter_rows(blocks, page_height):
     """Recover centered publication information from source line geometry.
 
@@ -171,6 +428,159 @@ def front_matter_rows(blocks, page_height):
     italics, links and commas can split it into independent formula runs.
     """
     dates = []
+    contact_tops = set()
+    for block in blocks:
+        members = block.get("lines", ())
+        if len(members) != 1 or members[0]["bbox"][1] >= page_height * 0.4:
+            continue
+        row = members[0]
+        contact = "".join(s.get("text", "") for s in row["spans"]).strip()
+        # A row of separately marked e-mail addresses provides the same
+        # lower boundary for numbered affiliations as a receipt date.
+        if row.get("dir", (1, 0)) == (1, 0) and re.fullmatch(
+            r"(?:[*†‡]\s*[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,20}\s*[,;]\s*){1,7}"
+            r"[*†‡]\s*[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,20}",
+            contact,
+        ):
+            contact_tops.add(row["bbox"][1])
+            yield "publisher_identity", row["bbox"]
+    # A single author needs different evidence from a comma-separated
+    # byline. Check the raised number against the next institution line.
+    for index, (current, following) in enumerate(zip(blocks, blocks[1:])):
+        lines = current.get("lines", ())
+        addresses = following.get("lines", ())
+        if len(lines) == 1 and addresses and index + 2 < len(blocks):
+            # A two-author byline can lack initials, raised digits or a
+            # corresponding-author star. A named contact immediately after
+            # the institution identifies one of the two names independently.
+            row = lines[0]
+            byline = "".join(s["text"] for s in row["spans"]).strip()
+            people = byline.split(" and ")
+            if len(people) == 2 and row["bbox"][1] < 0.4 * page_height:
+                address = "".join(s["text"] for s in addresses[0]["spans"])
+                contact = "".join(
+                    span["text"]
+                    for line in blocks[index + 2].get("lines", ())
+                    for span in line["spans"]
+                )
+                if (
+                    looks_like_affiliation(address)
+                    and abs(row["bbox"][0] - addresses[0]["bbox"][0]) <= 2
+                    and all(
+                        re.fullmatch(
+                            r"[A-ZÀ-Þ][\w’'-]+(?:\s+(?:van|von|de|der|del|da|di|la)){0,3}"
+                            r"\s+[A-ZÀ-Þ][\w’'-]+",
+                            person,
+                        )
+                        for person in people
+                    )
+                    and any(
+                        re.match(
+                            r"^Correspondence(?: to)?:\s+"
+                            + re.escape(person)
+                            + r"\s+\(\S+@\S+\)$",
+                            contact,
+                        )
+                        for person in people
+                    )
+                ):
+                    yield "publisher_identity", row["bbox"]
+                    continue
+        if len(lines) == 2 and addresses:
+            # An ORCID badge can separate the name from a raised affiliation
+            # number and correspondence marker, producing two PDF lines.
+            a, b = lines
+            suffix = "".join(s["text"] for s in b["spans"]).strip()
+            if (
+                a["spans"]
+                and b["spans"]
+                and re.fullmatch(r"\d{1,2}[¶*†‡]", suffix)
+                and 0 <= b["bbox"][0] - a["bbox"][2] <= 1.8 * a["spans"][0]["size"]
+                and b["bbox"][3] > a["bbox"][1]
+            ):
+                marker = dict(b["spans"][0], text=suffix[:-1])
+                lines = [
+                    {
+                        "spans": [*a["spans"], marker],
+                        "bbox": (
+                            a["bbox"][0],
+                            min(a["bbox"][1], b["bbox"][1]),
+                            b["bbox"][2],
+                            a["bbox"][3],
+                        ),
+                    }
+                ]
+        if len(lines) != 1 or not addresses:
+            continue
+        line, address = lines[0], addresses[0]
+        spans = line.get("spans", ())
+        if (
+            spans
+            and line["bbox"][1] < 0.4 * page_height
+            and abs(line["bbox"][0] - address["bbox"][0]) < 1.5
+            and 0 <= address["bbox"][1] - line["bbox"][3] < 2 * spans[0].get("size", 0)
+        ):
+            name = "".join(s["text"] for s in spans).strip()
+            follow = "".join(s["text"] for s in address["spans"]).strip()
+            if re.fullmatch(
+                r"(?:[A-ZÀ-Þ][\w’'.-]+ ){1,4}[A-ZÀ-Þ][\w’'-]+(?:,\s*[A-Z]{2,10}){1,4}",
+                name,
+            ) and re.fullmatch(
+                r"See end of (?:the )?article for authors?[’']s? affiliations?\.",
+                follow,
+                re.I,
+            ):
+                yield "publisher_identity", line["bbox"]
+                continue
+        if len(spans) < 2 or line["bbox"][1] > page_height * 0.40:
+            continue
+        first, mark = spans[0], spans[-1]
+        label, size = mark["text"].strip(), first.get("size", 0)
+        if label in {"*", "†", "‡"} and size:
+            name = _byline_classification_text("".join(s["text"] for s in spans[:-1]))
+            affiliation = "".join(s.get("text", "") for s in address["spans"]).strip()
+            if (
+                2 <= len(name.split()) <= 5
+                and all(_STRICT_BYLINE_NAME_TOKEN_RE.fullmatch(w) for w in name.split())
+                and not looks_like_affiliation(name)
+                and looks_like_affiliation(affiliation)
+                and -0.2 * size <= address["bbox"][1] - line["bbox"][3] < 2 * size
+                and abs(address["bbox"][0] - line["bbox"][0]) < size
+                and address["spans"]
+                and 0 < address["spans"][0].get("size", 0) < size
+            ):
+                yield "publisher_identity", line["bbox"]
+            continue
+        if (
+            not re.fullmatch(r"\d{1,2}", label)
+            or not size
+            or not 0 < mark.get("size", 0) < 0.86 * size
+            or not first.get("origin")
+            or not mark.get("origin")
+            or not 0.12 * size < first["origin"][1] - mark["origin"][1] < size
+            or not -0.2 * size <= address["bbox"][1] - line["bbox"][3] < 2 * size
+            or (
+                abs(address["bbox"][0] - line["bbox"][0]) > 1.5 * size
+                and abs(
+                    address["bbox"][0]
+                    + address["bbox"][2]
+                    - line["bbox"][0]
+                    - line["bbox"][2]
+                )
+                > 1.5 * size
+            )
+        ):
+            continue
+        name = _byline_classification_text("".join(s["text"] for s in spans[:-1]))
+        institution = "".join(s["text"] for s in address["spans"]).strip()
+        if (
+            2 <= len(name.split()) <= 6
+            and all(_STRICT_BYLINE_NAME_TOKEN_RE.fullmatch(w) for w in name.split())
+            and not looks_like_affiliation(name)
+            and re.match(rf"{label}(?!\d)", institution)
+            and looks_like_affiliation(institution)
+        ):
+            yield "publisher_identity", line["bbox"]
     for block in blocks:
         for line in block.get("lines", ()):
             if (
@@ -184,18 +594,64 @@ def front_matter_rows(blocks, page_height):
             ):
                 yield "publisher_identity", line["bbox"]
             if re.fullmatch(
-                r"\(Received\s+\d{1,2}\s+[A-Za-z]+\s+(?:19|20)\d{2};"
-                r".{0,160}published\s+\d{1,2}\s+[A-Za-z]+\s+(?:19|20)\d{2}\)",
+                r"\((?:Received\s+\d{1,2}\s+[A-Za-z]+\s+(?:19|20)\d{2};"
+                r".{0,160}published(?: online)?\s+\d{1,2}\s+[A-Za-z]+\s+(?:19|20)\d{2}"
+                r"(?:;\s*corrected\s+\d{1,2}\s+[A-Za-z]+\s+(?:19|20)\d{2})?"
+                r"|Dated:\s+[A-Za-z]+\s+\d{1,2},\s+(?:19|20)\d{2})\)",
                 text,
             ):
                 dates.append(line["bbox"][1])
-                if len(block.get("lines", ())) == 1:
+                if len(block.get("lines", ())) == 1 or (
+                    line is block["lines"][-1]
+                    and looks_like_affiliation(
+                        " ".join(
+                            span.get("text", "")
+                            for other in block["lines"][:-1]
+                            for span in other["spans"]
+                        )
+                    )
+                ):
                     yield "publication_dates", line["bbox"]
     for block in blocks:
         lines = block.get("lines", ())
-        if not lines or not any(
-            0 <= top - lines[-1]["bbox"][3] < 0.04 * page_height for top in dates
+        if (
+            len(lines) > 1
+            and lines[-1]["bbox"][1] in dates
+            and (
+                any(
+                    re.fullmatch(
+                        r"AdvP[0-9A-Fa-f]{4,6}|CMTI\d+|NimbusRom\w*-ReguItal",
+                        s.get("font", ""),
+                    )
+                    for row in lines[:-1]
+                    for s in row["spans"]
+                )
+                or (
+                    len(lines) >= 3
+                    and all(
+                        len(row.get("spans", ())) > 1
+                        and row["spans"][0].get("text", "").strip() == str(index)
+                        and looks_like_affiliation(
+                            "".join(s.get("text", "") for s in row["spans"][1:])
+                        )
+                        for index, row in enumerate(lines[:-1], 1)
+                    )
+                )
+            )
         ):
+            # Some typesetters place the receipt date in the same PDF
+            # block as several numbered, publisher-coded addresses.
+            lines = lines[:-1]
+        if not lines:
+            continue
+        above_date = any(
+            0 <= top - lines[-1]["bbox"][3] < 0.04 * page_height for top in dates
+        )
+        above_contacts = len(lines) >= 2 and any(
+            -1 <= top - lines[-1]["bbox"][3] < 0.02 * page_height
+            for top in contact_tops
+        )
+        if not (above_date or above_contacts):
             continue
         rows = []
         for line in lines:
@@ -214,15 +670,39 @@ def front_matter_rows(blocks, page_height):
             elif not rows and len(lines) == 1:
                 rows.append([])
             if not rows or not all(
-                re.search(r"Italic|Oblique", s.get("font", ""), re.I) for s in spans
+                re.search(
+                    r"Italic|Oblique|^AdvP[0-9a-f]{4,6}$|^AdvOT[0-9a-f]{8}\.I$|^CMTI\d+$|^NimbusRom\w*-ReguItal$",
+                    s.get("font", ""),
+                    re.I,
+                )
+                for s in spans
             ):
                 break
             rows[-1].append(line)
         else:
+            if not above_date and len(rows) < 2:
+                continue
             for row in rows:
                 text = " ".join("".join(s["text"] for s in l["spans"]) for l in row)
+                # Numbered academic addresses in the same italic block can
+                # follow different postal conventions. One institution may
+                # omit the postal code, others omit the space inside it.
+                institution = (
+                    above_date
+                    and len(rows) >= 3
+                    and re.match(
+                        r"\d{1,2}(?:[A-Z][a-z]+ ){0,3}(?:Institute|University|Department|Center|Centre)\b",
+                        text,
+                    )
+                    and re.search(r",\s+[A-Z][A-Za-z -]{2,38}$", text)
+                )
                 if (
-                    not re.search(r"\b\d{4,6}\b", text)
+                    (
+                        not institution
+                        and not re.search(
+                            r"\b(?:\d{4,6}|[A-Z]\d[A-Z] ?\d[A-Z]\d)\b", text
+                        )
+                    )
                     or text.count(",") < 2
                     or re.search(r"[=<>@]|https?://", text)
                     or (
@@ -242,6 +722,634 @@ def front_matter_rows(blocks, page_height):
                         max(l["bbox"][2] for l in row),
                         row[-1]["bbox"][3],
                     )
+
+
+def italic_address_lines(blocks, height):
+    """Recognize a numbered stack of italic institutional and email rows."""
+    for index, block in enumerate(blocks):
+        lines = block.get("lines", ())
+        if (
+            not 3 <= len(lines) <= 30
+            or not block.get("bbox")
+            or block["bbox"][1] > 0.52 * height
+        ):
+            continue
+        addresses = []
+        left = block["bbox"][0]
+        for line in lines:
+            spans = line.get("spans", ())
+            if (
+                not spans
+                or line.get("dir", (1, 0)) != (1, 0)
+                or abs(line["bbox"][0] - left) > 2
+            ):
+                break
+            if any(
+                not re.search("Italic|Ital$", s.get("font", ""))
+                for s in spans
+                if s.get("text", "").strip()
+            ):
+                break
+            value = "".join(s.get("text", "") for s in spans).strip()
+            label = spans[0].get("text", "").strip()
+            if re.fullmatch(r"\d{1,2}", label) and len(spans) > 1:
+                if (
+                    int(label) != len(addresses) + 1
+                    or spans[0].get("size", 0) <= 0
+                    or spans[0]["size"] > 0.88 * spans[1].get("size", 0)
+                ):
+                    break
+                addresses.append([value, line["bbox"]])
+            elif addresses and not re.match(r"\d", value):
+                previous, box = addresses[-1]
+                x, y, r, b = line["bbox"]
+                if y < box[1] or y > box[3] + 4:
+                    break
+                addresses[-1] = [
+                    previous + " " + value,
+                    (min(x, box[0]), box[1], max(r, box[2]), b),
+                ]
+            else:
+                break
+        else:
+            contact = re.compile(r"\d{1,2}\s*[\w.+-]+@[\w.-]+\.[A-Za-z]{2,16}")
+            if len(addresses) < 3 or not contact.fullmatch(addresses[-1][0]):
+                continue
+            if (
+                sum(
+                    bool(
+                        re.search(
+                            r"\b(?:University|Institute|Laboratory|College)\b", text
+                        )
+                    )
+                    for text, _ in addresses
+                )
+                < 2
+            ):
+                continue
+            if any(
+                not contact.fullmatch(text)
+                and (
+                    text.count(",") < 2
+                    or not re.search(r"\d{4,6}\b", text)
+                    or re.search(r"[=<>@]", text)
+                )
+                for text, _ in addresses
+            ):
+                continue
+            for text, box in addresses:
+                yield (
+                    "publisher_identity"
+                    if contact.fullmatch(text)
+                    else "postal_affiliation"
+                ), box
+            if not index:
+                continue
+            preceding = blocks[index - 1].get("lines", ())
+            if len(preceding) == 1 and "bbox" in preceding[0]:
+                prev = preceding[0]
+                author = "".join(
+                    s.get("text", "") for s in prev.get("spans", ())
+                ).strip()
+                if (
+                    abs(prev["bbox"][0] - left) < 2
+                    and 0 < block["bbox"][1] - prev["bbox"][3] < 18
+                    and re.fullmatch(
+                        r"AND\s+[A-Z][A-Z-]+(?:\s+[A-Z][A-Z-]+){1,4}\s*\d+(?:,\d+)+",
+                        author,
+                    )
+                ):
+                    yield "publisher_identity", prev["bbox"]
+
+
+def interval_table_headings(blocks):
+    """Locate field headings above two or more timestamped observation rows."""
+    timestamp = re.compile(
+        r"(?:\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|\d{4}[-/]\d{1,2}[-/]\d{1,2})"
+        r",?\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s+[A-Z]{2,5})?"
+    )
+
+    def content(row):
+        return unicodedata.normalize(
+            "NFKC", "".join(s.get("text", "") for s in row.get("spans", ()))
+        ).strip()
+
+    for block, data in zip(blocks, blocks[1:]):
+        lines = block.get("lines", ())
+        if not 3 <= len(lines) <= 14 or not all(
+            row.get("dir", (1, 0)) == (1, 0) and row.get("spans") for row in lines
+        ):
+            continue
+        if not (
+            re.fullmatch(r"Start(?: time| date)?", content(lines[0]), re.I)
+            and re.fullmatch(r"End(?: time| date)?", content(lines[1]), re.I)
+        ):
+            continue
+        em = lines[0]["spans"][0].get("size", 0)
+        if not em or lines[1]["bbox"][0] - lines[0]["bbox"][0] < 6 * em:
+            continue
+        bottom = max(r["bbox"][3] for r in lines)
+        dates = [
+            r
+            for r in data.get("lines", ())
+            if timestamp.fullmatch(content(r)) and r.get("dir", (1, 0)) == (1, 0)
+        ]
+        if len(dates) < 4 or not 0 <= dates[0]["bbox"][1] - bottom < 2 * em:
+            continue
+        # Both date columns must be supported on the very same rows.
+        columns = [
+            [r["bbox"][1] for r in dates if abs(r["bbox"][0] - h["bbox"][0]) < 0.5 * em]
+            for h in lines[:2]
+        ]
+        if (
+            sum(
+                any(abs(y - other) < 0.25 * em for other in columns[1])
+                for y in columns[0]
+            )
+            < 2
+        ):
+            continue
+        top = lines[0]["bbox"][1]
+        heads = [r for r in lines if abs(r["bbox"][1] - top) < 0.25 * em]
+        for h in heads:
+            if not re.fullmatch(r"[A-Z][a-z]+(?: [a-z]+){0,3}", content(h)):
+                continue
+            x0, y0, x1, y1 = h["bbox"]
+            rest = [
+                r
+                for r in lines
+                if 0.85 * em < r["bbox"][1] - y0 < 1.55 * em
+                and re.fullmatch(r"[a-z]{3,30}", content(r))
+                and (
+                    abs(r["bbox"][0] - x0) < 0.35 * em
+                    or abs(r["bbox"][2] - x1) < 0.35 * em
+                )
+            ]
+            if len(rest) == 1:
+                a, _, c, d = rest[0]["bbox"]
+                x0, x1, y1 = min(x0, a), max(x1, c), d
+            yield "source_table_text", (x0, y0, x1, y1)
+
+
+def coordinate_table_cells(blocks):
+    """Find anatomical labels in an x/y/z table without moving coordinates.
+
+    Require a hemisphere header and at least three aligned rows with an
+    explicit side and three numbers. Each translated label stays in its
+    own cell. A neighboring coordinate, test statistic or p-value is never
+    part of the text region.
+    """
+    rows = []
+    for block in blocks:
+        for line in block.get("lines", ()):
+            if not line.get("bbox") or line.get("dir", (1, 0)) != (1, 0):
+                continue
+            text = "".join(span.get("text", "") for span in line["spans"]).strip()
+            if text:
+                rows.append((text, line["bbox"]))
+    for text, xyz in rows:
+        if not re.fullmatch(r"x\s+y\s+z", text, re.I):
+            continue
+        em = xyz[3] - xyz[1]
+        if em <= 0:
+            continue
+        sides = [
+            r
+            for v, r in rows
+            if v in ("Sphere", "Hemisphere")
+            and r[2] < xyz[0]
+            and xyz[0] - r[2] < 3 * em
+            and abs(r[1] - xyz[1]) < 0.25 * em
+        ]
+        if len(sides) != 1:
+            continue
+        side = sides[0]
+        coords = [
+            r
+            for v, r in rows
+            if abs(r[0] - xyz[0]) < 0.35 * em
+            and r[1] > xyz[3]
+            and re.fullmatch(r"[−-]?\d{1,3}(?:,?\s+[−-]?\d{1,3}){2}", v)
+        ]
+        evidence = sorted(
+            r[1]
+            for v, r in rows
+            if v in ("L", "R")
+            and abs(r[0] - side[0]) < 0.3 * em
+            and any(abs(r[1] - c[1]) <= 0.35 * em for c in coords)
+        )
+        end = xyz[1]
+        used = 0
+        for y in evidence:
+            if y - end > 7.5 * em:
+                break
+            end = y
+            used += 1
+        if used < 3:
+            continue
+        labels = sorted(
+            [
+                (r[1], v, r)
+                for v, r in rows
+                if xyz[1] - 1.6 * em <= r[1] <= end + 0.3 * em
+                and r[2] < side[0] - 0.15 * em
+                and side[0] - r[0] < 24 * em
+                and re.fullmatch(r"[A-Za-z][A-Za-z /()-]{2,67}(?: \d+(?:-\d+)?)?", v)
+                and re.search("[a-z]{2}", v)
+            ],
+            key=lambda q: q[0],
+        )
+        if not any(v in ("Brain", "Brain structure") for _, v, _ in labels[:3]):
+            continue
+        yield "source_table_text", side
+        for name, rect in rows:
+            if (
+                name == "Maxima"
+                and abs(xyz[0] - rect[0]) < 0.2 * em
+                and 0.8 * em < xyz[1] - rect[1] < 2 * em
+            ):
+                yield "source_table_text", rect
+        pos = 0
+        while pos < len(labels):
+            _, value, rect = labels[pos]
+            pos += 1
+            if pos < len(labels):
+                _, word, nxt = labels[pos]
+                if (
+                    word[0].islower()
+                    and abs(nxt[0] - rect[0]) < 0.2 * em
+                    and 0.85 * em < nxt[1] - rect[1] < 1.4 * em
+                    and not any(abs(nxt[1] - y) < 0.3 * em for y in evidence)
+                ):
+                    rect = (rect[0], rect[1], max(rect[2], nxt[2]), nxt[3])
+                    pos += 1
+            yield "source_table_text", rect
+
+
+def description_table_cells(blocks):
+    """Recover wrapped prose under an explicit description/definition heading.
+
+    Each PDF block must correspond to a whole row. The shared left edges
+    and first baselines prove which wrapped lines belong to which column.
+    Never merge a row of numerical measurements into its description.
+    """
+
+    def text(row):
+        return "".join(span["text"] for span in row["spans"]).strip()
+
+    for index, block in enumerate(blocks):
+        header = block.get("lines", ())
+        if not 2 <= len(header) <= 6 or not all(
+            row["spans"] and row.get("dir", (1, 0)) == (1, 0) for row in header
+        ):
+            continue
+        labels = [text(row) for row in header]
+        if not any(
+            re.fullmatch(r"(?:Description|Definition|Interpretation)\*?", label, re.I)
+            for label in labels
+        ) or not all(
+            re.fullmatch(r"[A-Za-z][A-Za-z /-]{1,32}\*?", label) for label in labels
+        ):
+            continue
+        em = header[0]["spans"][0].get("size", 0)
+        starts = [row["bbox"][0] for row in header]
+        if (
+            not em
+            or any(x2 - x1 < 6 * em for x1, x2 in zip(starts, starts[1:]))
+            or any(
+                abs(row["bbox"][1] - header[0]["bbox"][1]) > 0.4 * em for row in header
+            )
+        ):
+            continue
+        accepted = []
+        previous = max(row["bbox"][3] for row in header)
+        for candidate in blocks[index + 1 : index + 81]:
+            row = candidate.get("lines", ())
+            if not row or not -0.2 * em <= row[0]["bbox"][1] - previous <= 2 * em:
+                break
+            groups = [[] for _ in header]
+            for line in row:
+                x, top, right, bottom = line["bbox"]
+                col = min(range(len(starts)), key=lambda i: abs(starts[i] - x))
+                if (
+                    abs(starts[col] - x) > 0.55 * em
+                    or line.get("dir", (1, 0)) != (1, 0)
+                    or not line["spans"]
+                    or not re.search(r"[a-z]{2,}", text(line))
+                    or (col + 1 < len(starts) and right > starts[col + 1] - 0.1 * em)
+                    or abs(line["spans"][0].get("size", 0) - em) > 0.18 * em
+                ):
+                    break
+                groups[col].append(line)
+            if (
+                sum(map(len, groups)) != len(row)
+                or not all(groups)
+                or any(
+                    abs(group[0]["bbox"][1] - row[0]["bbox"][1]) > 0.35 * em
+                    for group in groups
+                )
+                or sum(len(text(line).split()) for line in row) < 7
+            ):
+                break
+            previous = max(line["bbox"][3] for line in row)
+            accepted.append(groups)
+        if len(accepted) < 2:
+            continue
+        for row in header:
+            yield "source_table_text", row["bbox"]
+        for groups in accepted:
+            for group in groups:
+                yield "source_table_text", (
+                    min(r["bbox"][0] for r in group),
+                    min(r["bbox"][1] for r in group),
+                    max(r["bbox"][2] for r in group),
+                    max(r["bbox"][3] for r in group),
+                )
+
+
+def is_metric_table_caption(text: str) -> bool:
+    title = re.fullmatch(
+        r"([A-Z][A-Za-z -]{5,160})\s*\(\s*Å(?:\s*[23²³]|\s*,\s*[º°])?\s*\)",
+        text.strip(),
+    )
+    return bool(
+        title
+        and re.search(
+            r"\b(?:coordinates?|parameters?|geometry|distances?|angles?)\b",
+            title[1],
+            re.I,
+        )
+    )
+
+
+def site_name_cells(texts, paragraphs) -> set[int]:
+    """Preserve original site names in an inventory of measured places."""
+    cells = [
+        (i, text.strip(), p)
+        for i, (text, p) in enumerate(zip(texts, paragraphs))
+        if p.region_kind == "table_cell"
+    ]
+    result = set()
+    for index, heading, column in cells:
+        if not re.fullmatch(
+            r"(?:research object|property name|site name|study site)s?", heading, re.I
+        ):
+            continue
+        headers = [
+            label
+            for _, label, row in cells
+            if abs(row.y0 - column.y0) < column.size * 0.55
+        ]
+        if not (
+            any(re.match(r"Area\s*\(", s, re.I) for s in headers)
+            and any(re.search(r"\b(?:type|class|category)\b", s, re.I) for s in headers)
+        ):
+            continue
+        proper = []
+        for i, name, row in cells:
+            if (
+                i <= index
+                or row.y0 >= column.y0
+                or abs(row.x0 - column.x0) > column.size * 0.5
+            ):
+                continue
+            if proper and paragraphs[proper[-1]].y0 - row.y0 > 3.5 * column.size:
+                break
+            if (
+                re.fullmatch(r"[A-ZÀ-Þ][\w’'. -]{1,52}", name)
+                and len(name.split()) <= 6
+            ):
+                proper.append(i)
+            elif (
+                proper
+                and i == proper[-1] + 1
+                and re.search(r"\b(?:former|original|and|of)$", texts[i - 1].strip())
+                and re.fullmatch(r"[a-z]{2,25}", name)
+            ):
+                proper.append(i)
+            else:
+                break
+        if len(proper) >= 6:
+            result.update(proper)
+    return result
+
+
+def scientific_name_cells(texts, paragraphs) -> set[int]:
+    """Protect binomials only beneath an explicit scientific-name heading."""
+    cells = [
+        (i, text.strip(), p)
+        for i, (text, p) in enumerate(zip(texts, paragraphs))
+        if p.region_kind == "table_cell"
+    ]
+    result = set()
+    for index, heading, column in cells:
+        if not re.fullmatch(r"(?:Scientific|Latin|Binomial) names?", heading, re.I):
+            continue
+        if not any(
+            abs(row.y0 - column.y0) < column.size * 0.5
+            and re.fullmatch(r"(?:Common|English|Vernacular) names?", label, re.I)
+            for _, label, row in cells
+        ):
+            continue
+        names = []
+        for i, name, row in cells:
+            if (
+                i <= index
+                or row.y0 >= column.y0
+                or abs(row.x0 - column.x0) > column.size
+            ):
+                continue
+            if not re.fullmatch(r"[A-Z][a-z]{2,34} [A-Za-z][a-z-]{2,35}", name):
+                break
+            names.append(i)
+        if len(names) >= 3:
+            result.update(names)
+    return result
+
+
+def regression_term_cells(texts, paragraphs) -> set[int]:
+    """Protect function calls in one confirmed predictor column."""
+    cells = {
+        i: t.strip()
+        for i, (t, p) in enumerate(zip(texts, paragraphs))
+        if p.region_kind == "table_cell"
+    }
+    result = set()
+    for i, label in cells.items():
+        if not re.fullmatch(r"(?:Variable|Predictor|Covariate|Term)s?", label, re.I):
+            continue
+        head = paragraphs[i]
+        if not any(
+            j != i
+            and abs(paragraphs[j].y0 - head.y0) < 0.4 * head.size
+            and re.fullmatch(
+                r"(?:p[- ]?value|estimate|coefficients?|(?:95%\s*)?confidence intervals?)",
+                s,
+                re.I,
+            )
+            for j, s in cells.items()
+        ):
+            continue
+        column = {
+            j: s
+            for j, s in cells.items()
+            if j > i
+            and paragraphs[j].y0 < head.y0
+            and abs(paragraphs[j].x0 - head.x0) < 0.35 * head.size
+        }
+        groups = {}
+        for j, entry in column.items():
+            term = re.fullmatch(
+                r"([A-Za-z]{1,12})\(([a-zA-Z][a-zA-Z0-9_.]{1,35})\)", entry
+            )
+            if term:
+                groups.setdefault(term[2], []).append((j, term[1]))
+        for token, calls in groups.items():
+            if token in column.values() and len({func for _, func in calls}) >= 2:
+                result.update(j for j, _ in calls)
+    return result
+
+
+def benchmark_identifiers(texts, paragraphs, formulas) -> set[int]:
+    """Preserve metric codes, translation directions and system identifiers."""
+    cells = {
+        i: t.strip()
+        for i, (t, p) in enumerate(zip(texts, paragraphs))
+        if p.region_kind == "table_cell"
+    }
+    language = re.compile(r"([a-z]?[A-Z]{2,8}) ([A-Z][a-z][A-Z][a-z])")
+    pairs = {i: m.groups() for i, t in cells.items() if (m := language.fullmatch(t))}
+    result = set()
+    for i, value in cells.items():
+        # Repeated comparisons against a shared baseline can label a
+        # second header row under the names of evaluated systems.
+        if not re.fullmatch(r"([A-Z]{2,8})(?:\s+\1\s+vs\.?\s+[A-Z]\.){3,10}", value):
+            continue
+        row = paragraphs[i]
+        names = [
+            j
+            for j, name in cells.items()
+            if j < i
+            and 0.75 * row.size < paragraphs[j].y0 - row.y0 < 2.3 * row.size
+            and row.x0 <= paragraphs[j].x0 < paragraphs[j].x1 <= row.x1 + row.size
+            and re.fullmatch(r"[a-z]?[A-Z][\w.-]{2,29}", name)
+        ]
+        if len(names) >= 3 and any(re.search(r"[a-z][A-Z]", cells[j]) for j in names):
+            result.update(names)
+            result.add(i)
+    if len(pairs) >= 3 and len({p[1] for p in pairs.values()}) >= 2:
+        result.update(pairs)
+        result.update(
+            i for i, t in cells.items() if re.fullmatch(r"[a-z][A-Z]{2,8}", t)
+        )
+    for index, heading in cells.items():
+        if heading != "System":
+            continue
+        head = paragraphs[index]
+        metrics = []
+        for i, value in cells.items():
+            if i <= index or abs(paragraphs[i].y0 - head.y0) > 0.25 * head.size:
+                continue
+            if not re.fullmatch(
+                r"(?:[a-z]?[A-Z]{2,8}(?: [A-Z]{2,8})?\{v\d+\}\s*)+", value
+            ):
+                continue
+            ids = re.findall(r"\{v(\d+)\}", value)
+            if all(
+                int(n) < len(formulas) and formulas[int(n)] in {"↑", "↓"} for n in ids
+            ):
+                metrics.append(i)
+        if len(metrics) < 2:
+            continue
+        result.update(metrics)
+        for i, value in cells.items():
+            if (
+                i <= index
+                or abs(paragraphs[i].x0 - head.x0) > head.size
+                or i + 1 >= len(texts)
+            ):
+                continue
+            adjacent = re.fullmatch(r"\{v(\d+)\}", texts[i + 1].strip())
+            if (
+                adjacent
+                and int(adjacent[1]) < len(formulas)
+                and len(re.findall(r"\d", formulas[int(adjacent[1])])) >= 5
+                and abs(paragraphs[i + 1].y0 - paragraphs[i].y0) < 0.5 * head.size
+                and re.fullmatch(r"[a-z]?[A-Z][\w.-]*(?: [A-Z][\w.-]*)?", value)
+            ):
+                result.add(i)
+    return result
+
+
+def table_api_cells(texts, paragraphs) -> set[int]:
+    """Recognize a method inventory with package-qualified function calls."""
+    cells = {
+        i: t.strip()
+        for i, (t, p) in enumerate(zip(texts, paragraphs))
+        if p.region_kind == "table_cell"
+    }
+    namespace = re.compile(r"[A-Za-z][\w.]*::[A-Za-z][\w.]*")
+    calls = [i for i, t in cells.items() if namespace.fullmatch(t)]
+    headings = [
+        i
+        for i, t in cells.items()
+        if re.search(r"\b(?:functions?|methods?)\b", t, re.I)
+        and re.search(r"\bclass(?:es)?\b", t, re.I)
+    ]
+    if len(calls) < 2 or not headings:
+        return set()
+    first, last = min(headings), max(calls)
+    literals = set()
+    for i, value in cells.items():
+        if not first < i <= last:
+            continue
+        code = re.sub(r'^["“][A-Za-z0-9._]+["”]\s+', "", value)
+        if (
+            namespace.fullmatch(value)
+            or re.fullmatch(r"[a-z]{1,5}[A-Z]{2,8}", value)
+            or re.fullmatch(r"[A-Za-z][\w.]*(?:,\s*[A-Za-z][\w.]*){2,},?", code)
+            or (
+                re.fullmatch(r"[a-z]{2,20}", value)
+                and cells.get(i - 1, "").endswith(",")
+            )
+        ):
+            literals.add(i)
+    return literals
+
+
+def instrument_model_cells(texts, paragraphs) -> set[int]:
+    """Preserve a trade name plus model number next to its equipment label."""
+    instruments = [
+        p
+        for t, p in zip(texts, paragraphs)
+        if p.region_kind == "table_cell"
+        and re.fullmatch(
+            r"(?:diffractometer|spectrometer|microscope|detector|instrument|"
+            r"analy[sz]er|camera)(?: model)?[:.]?",
+            t.strip(),
+            re.I,
+        )
+    ]
+    if not instruments:
+        return set()
+    keep = set()
+    for i, (text, p) in enumerate(zip(texts, paragraphs)):
+        if p.region_kind != "table_cell" or not re.fullmatch(
+            r"[A-Z][A-Za-z-]{2,32}\s+(?=[A-Z0-9-]*[0-9-])"
+            r"[A-Z0-9][A-Z0-9-]{1,20}(?:\s+[A-Z0-9-]{2,20}){0,3}",
+            text.strip(),
+        ):
+            continue
+        for label in instruments:
+            same_row = label.x1 < p.x0 and abs(label.y0 - p.y0) < 0.3 * p.size
+            next_line = (
+                0.8 * p.size < p.y0 - label.y0 < 1.6 * p.size
+                and abs(label.x0 - p.x0) < 1.5 * p.size
+            )
+            if same_row or next_line:
+                keep.add(i)
+                break
+    return keep
 
 
 def table_author_cells(texts, paragraphs, formulas) -> set[int]:
@@ -462,18 +1570,14 @@ def author_byline_chars(page: LTPage) -> set[LTChar]:
 def orcid_list_chars(page: LTPage) -> set[LTChar]:
     """Keep author names, accent glyphs and identifier URLs with their icons.
 
-    Require at least two short author/URL rows. An ORCID link mentioned in an
-    ordinary sentence must remain translatable. Glyph positions are retained,
-    rather than reflowing the text while publisher artwork stays in place.
+    Require repeated short author/URL rows or one under an aligned ORCID
+    heading. A link mentioned in an ordinary sentence must remain translatable.
     """
     rows = []
-    for line in _lines([item for item in page if isinstance(item, LTChar)]):
-        pieces = []
-        for index, char in enumerate(line):
-            if index and char.x0 - line[index - 1].x1 > char.size * 0.18:
-                pieces.append(" ")
-            pieces.append(char.get_text())
-        text = "".join(pieces).strip()
+    lines = _lines([item for item in page if isinstance(item, LTChar)])
+    tagged = []
+    for index, line in enumerate(lines):
+        text = _spaced_text(line)
         match = _ORCID.search(text)
         if match is None:
             continue
@@ -483,6 +1587,26 @@ def orcid_list_chars(page: LTPage) -> set[LTChar]:
         if len(prefix.split()) > 7:
             continue
         rows.append(line)
+        if index and prefix:
+            heading = lines[index - 1]
+            size = median(ch.size for ch in line)
+            # Some subset fonts encode the spaces as tiny positioning
+            # advances. Infer boundaries only inside this tagged name row.
+            name = _byline_classification_text(prefix)
+            if re.fullmatch(r"[A-Z][a-z]+[A-Z]{0,3}(?:[A-Z][a-z]+){1,4}", name):
+                name = re.sub(r"(?<!^)(?=[A-Z])", " ", name)
+            if (
+                re.fullmatch(r"ORCID\s*iDs?", _spaced_text(heading), re.I)
+                and 2 <= len(name.split()) <= 6
+                and abs(heading[0].x0 - line[0].x0) < size
+                and 0.7 * size < heading[0].y0 - line[0].y0 < 4 * size
+                and all(
+                    _STRICT_BYLINE_NAME_TOKEN_RE.fullmatch(word)
+                    or re.fullmatch(r"[A-Z]", word)
+                    for word in name.split()
+                )
+            ):
+                tagged.extend(heading + line)
     if len(rows) < 2:
-        return set()
-    return {char for row in rows for char in row}
+        return set(tagged)
+    return set(tagged).union(*rows)

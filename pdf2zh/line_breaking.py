@@ -46,7 +46,7 @@ _URL_PREFIX_RE = re.compile(
 _BARE_DOMAIN_NAME = (
     r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
     r"(?:com|org|net|edu|gov|mil|int|io|ai|info|biz|cn|uk|de|fr|jp|"
-    r"ch|nl|ca|au|eu|us|ac|science|online)"
+    r"ch|nl|ca|au|eu|us|ac|li|science|online)"
 )
 _BARE_DOMAIN_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_./@-])" + _BARE_DOMAIN_NAME + r"/(?=[A-Za-z0-9_~%])"
@@ -67,6 +67,22 @@ _EMAIL_RE = re.compile(
 _DOI_RE = re.compile(
     r"(?:(?:doi):)?10\.\d{4,9}/[-._;()/:A-Za-z0-9]+",
     re.IGNORECASE,
+)
+_CSTR_RE = re.compile(
+    r"(?<![A-Za-z0-9])CSTR[ \t]*[:：][ \t]*\d{5}\.\d{2}\."
+    r"[A-Za-z0-9]+(?:[._/-][A-Za-z0-9]+)+(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_ABBREVIATED_JOURNAL_RECORD = (
+    r"(?:[A-Z][A-Za-z]{0,15}\.[ \t]+){2,8}(?:[A-Z][ \t]+)?"
+    r"\d{1,4}(?:\(\d{1,3}\))?"
+    r"(?:,[ \t]*[A-Za-z]?\d{2,9}(?:[−–-]\d{1,9})?"
+    r"(?:[ \t]+\((?:18|19|20)\d{2}[a-z]?\))?"
+    r"|[ \t]+\((?:18|19|20)\d{2}[a-z]?\)[ \t]+[A-Za-z]?\d{1,9}(?:[−–-]\d{1,9})?)"
+)
+_BRACKETED_JOURNAL_RE = re.compile(
+    rf"\[[ \t]*{_ABBREVIATED_JOURNAL_RECORD}"
+    rf"(?:[ \t]*;[ \t]*{_ABBREVIATED_JOURNAL_RECORD}){{0,7}}[ \t]*\]"
 )
 
 _WORD_SEPARATORS = frozenset("-'’_./:")
@@ -123,11 +139,11 @@ class RenderAtom:
 
 @dataclass(frozen=True, slots=True)
 class ProtectedLiteral:
-    """A URL, DOI, or email span whose characters must survive translation."""
+    """A URL, persistent identifier or email that must survive translation."""
 
     start: int
     end: int
-    kind: Literal["url", "doi", "email"]
+    kind: Literal["url", "doi", "email", "cstr", "journal"]
     text: str
 
 
@@ -412,6 +428,17 @@ def protected_literal_at(text: str, start: int) -> ProtectedLiteral | None:
     if email is not None and not re.search(r"\s", email.group(0)):
         return ProtectedLiteral(start, email.end(), "email", email.group(0))
 
+    if text[start : start + 1] in ("c", "C"):
+        identifier = _CSTR_RE.match(text, start)
+        if identifier:
+            return ProtectedLiteral(start, identifier.end(), "cstr", identifier[0])
+    if text.startswith("[", start):
+        # A complete inline citation may contain several abbreviation
+        # periods and a semicolon. They are not prose sentence boundaries.
+        citation = _BRACKETED_JOURNAL_RE.match(text, start)
+        if citation:
+            return ProtectedLiteral(start, citation.end(), "journal", citation[0])
+
     doi = _DOI_RE.match(text, start)
     if doi is not None:
         end = doi.end()
@@ -426,7 +453,7 @@ def protected_literal_at(text: str, start: int) -> ProtectedLiteral | None:
 
 
 def iter_protected_literals(text: str) -> Iterator[ProtectedLiteral]:
-    """Yield canonical URL, DOI, and email spans from *text*."""
+    """Yield canonical URL, persistent identifier and email spans from *text*."""
 
     cursor = 0
     while cursor < len(text):
@@ -439,8 +466,10 @@ def iter_protected_literals(text: str) -> Iterator[ProtectedLiteral]:
 
 
 def is_protected_literal_only(text: str) -> bool:
-    """Whether the entire stripped text is one canonical URL, DOI or email."""
+    """Whether the entire text is one URL, DOI, email or account handle."""
     stripped = text.strip()
+    if re.fullmatch(r"@[A-Za-z0-9](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9])?", stripped):
+        return True
     literal = protected_literal_at(stripped, 0)
     return literal is not None and literal.end == len(stripped)
 
@@ -724,6 +753,31 @@ def _join_formula_line_break_units(
         merged.append(LineBreakUnit(tuple(atoms)))
 
     yield from merged
+
+
+def keep_measurements_together(
+    units: Iterable[LineBreakUnit], spans: Iterable[tuple[int, int]]
+) -> Iterator[LineBreakUnit]:
+    """Avoid a break between a measured number and a verified font run.
+
+    Preserve existing punctuation, italic and display-math boundaries. Only
+    join whole adjacent units when the measure is local to those units.
+    """
+    ranges = iter(spans)
+    current = next(ranges, None)
+    pending = []
+    for unit in units:
+        while current and current[1] <= unit.start:
+            current = next(ranges, None)
+        if current and unit.start < current[1] and unit.end > current[0]:
+            pending.extend(unit.atoms)
+            if unit.end >= current[1]:
+                yield LineBreakUnit(tuple(pending))
+                pending = []
+            continue
+        yield unit
+    if pending:
+        yield LineBreakUnit(tuple(pending))
 
 
 def iter_line_break_units(text: str) -> Iterator[LineBreakUnit]:

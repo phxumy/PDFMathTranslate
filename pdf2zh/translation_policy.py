@@ -4,6 +4,19 @@ import re
 from dataclasses import dataclass
 from typing import Sequence
 
+from pdf2zh.journal_references import (
+    author_date_title_spans,
+    boxed_date_title,
+    colon_reference_spans,
+    comma_date_titles,
+    journal_work_title,
+    is_incomplete_author_list,
+    is_resolved_vancouver_fragment,
+    mixed_author_date_titles,
+    split_terminal_column,
+    hanging_work_title,
+)
+
 ROLE_TRANSLATE = "translate"
 ROLE_PRESERVE = "preserve"
 ROLE_REFERENCE = "reference"
@@ -57,6 +70,10 @@ def is_correspondence_names(text: str) -> bool:
     full_name = rf"{word}\s+(?:[A-Z]\.\s+){{0,2}}{word}"
     return bool(
         re.fullmatch(rf"{name}\s+(?:or|and)\s+{name}\.?", text)
+        or re.fullmatch(
+            rf"(?:{name}|{full_name})\s+\((?:\[\[PDF2ZH_FLOW_\d+\]\]|[\w.+-]+@[\w.-]+\.\w+)\)\.?",
+            text,
+        )
         or re.fullmatch(rf"\[\[PDF2ZH_FLOW_\d+\]\]\s*\({name}\)\.?", text)
         or (
             re.search(r"\s[A-Z]\.\s", text)
@@ -68,13 +85,20 @@ def is_correspondence_names(text: str) -> bool:
 def is_quantum_gate_label(text: str) -> bool:
     """Preserve a standalone standard gate identifier, never surrounding prose."""
     if re.fullmatch(
+        r"(?:CPHASE|CPhase|Cphase|C?R[xyzXYZ]|fSim)\s*"
+        r"\(\s*(?:\{v\d+\}|[−-]?(?:\d+)?[θϕφπ](?:/[1-9]\d*)?)"
+        r"(?:\s*,\s*(?:\{v\d+\}|[θϕφ]))?\s*\)",
+        text.strip(),
+    ):
+        return True
+    if re.fullmatch(
         r"(?:Pauli[-–](?:[XYZ]|\{v\d+\})|Hadamard\s*\((?:H\)|\{v\d+\}\)?)|\(CNOT\))",
         text.strip(),
     ):
         return True
     return bool(
         re.fullmatch(
-            r"(?:√\s*)?(?:iSWAP|SWAP|CNOT|CX|CY|CZ|CV|CCX|CCZ|QFT|ECP|fSim)"
+            r"(?:√\s*)?(?:iSWAP|SWAP|CNOT|CX|CY|CZ|CV|CCX|CCZ|QFT|ECP|fSim|CPHASE|CPhase)"
             r"(?:†|[1-9]\d?/[1-9]\d?|\^(?:[1-9]\d?/[1-9]\d?|"
             r"\([1-9]\d?/[1-9]\d?\)|\{[1-9]\d?/[1-9]\d?\}))?",
             text.strip(),
@@ -84,6 +108,15 @@ def is_quantum_gate_label(text: str) -> bool:
 
 def is_publication_catalogue(text: str) -> bool:
     """An entire publisher/year field contains no prose to translate."""
+    # A publisher's last-page citation may leave the article locator
+    # blank. The issue and DOI still identify a complete metadata row.
+    if re.fullmatch(
+        r"[A-Z][a-zA-Z&-]{2,28}(?: [A-Z][A-Za-z&-]{1,27}){0,4}\s+"
+        r"\d{1,5}\s*\(\d{1,5}\),\s*(?:[a-z]?\d+(?:[-–]\d+)?)?\.\s+"
+        r"DOI:\s*10\.\d{4,9}/\S+",
+        text.strip(),
+    ):
+        return True
     publisher = (
         r"(?:Springer(?:[- ]Verlag)?|Wiley(?:[- ](?:VCH|IEEE))?|Elsevier|"
         r"Prentice[- ]Hall|Academic Press|(?:[A-Z][A-Za-z'-]+\s+){1,4}University Press|"
@@ -137,7 +170,18 @@ def is_running_header_segment(segment: SourceSegment) -> bool:
     line_height = float(segment.y1) - float(segment.y0)
     if line_height <= 0.0:
         return False
-    if segment.y0 < page_height * 0.94:
+    # Small-cap author running heads may sit just below the ordinary
+    # margin cutoff. Only expand it for a list of bare surnames.
+    surname = r"[A-ZÀ-Þ][A-Za-zÀ-ÖØ-öø-ÿ'’\-]{1,36}"
+    author_header = (
+        segment.page_index > 0
+        and segment.y0 >= page_height * 0.91
+        and re.fullmatch(
+            rf"(?:{surname},\s+){{2,24}}{surname},?\s+(?:and|&)\s+{surname}",
+            segment.text.strip(),
+        )
+    )
+    if segment.y0 < page_height * 0.94 and not author_header:
         return False
     if segment.y1 > page_height * 1.01:
         return False
@@ -184,6 +228,30 @@ class ExactReplacement:
 
 
 _FORMULA_RE = re.compile(r"\{\s*v([\d\s]+)\s*\}", re.IGNORECASE)
+
+
+def _is_grant_recipient_list(text: str) -> bool:
+    """Names and grant IDs alone are metadata. Funding sentences are prose."""
+    if len(text) > 1200 or text.count("(") < 2:
+        return False
+    body = re.sub(r"^[A-Z][A-Z0-9-]{1,15}:\s*", "", text.rstrip("."))
+    records = re.split(r"(?<=\))(?:,\s*(?:and\s+)?|\s+and\s+)", body)
+    if len(records) < 2:
+        return False
+    for record in records:
+        match = re.fullmatch(
+            r"[A-ZÀ-Þ][A-Za-zÀ-ÖØ-öø-ÿ'’\-]{1,45}\s*\(([^()]{3,160})\)", record
+        )
+        if not match or not re.search(r"\d", match[1]):
+            return False
+        # Permit identifiers with separators or capitalized funder names,
+        # never lower-case explanatory words such as "fellowship" or "grant".
+        if any(
+            not re.fullmatch(r"[A-Z0-9][A-Za-z0-9._/+:-]*", word)
+            for word in re.split(r"[, ]+", match[1])
+        ):
+            return False
+    return True
 
 
 def is_stoichiometric_fragment(text: str, formula_texts: Sequence[str]) -> bool:
@@ -272,10 +340,10 @@ _BIOGRAPHY_RE = re.compile(
 )
 _AFFILIATION_RE = re.compile(
     r"\b(?:Department|School|Faculty|Institute|Institut|Laboratory|"
-    r"Laboratoire|Center|Centre|College|University|Universit[ée]|"
+    r"Laboratoire|Center|Centre|College|University|Universit[ée]|Univ(?=\.)|"
     r"Division|Research\s+Center|Research\s+Centre|National\s+Laboratory|"
     r"Google\s+Research|IBM\s+Quantum|Microsoft\s+Quantum|"
-    r"Quantum\s+AI|Academy\s+of\s+Sciences)\b",
+    r"Quantum\s+AI|Research\s+Unit|Academy\s+of\s+(?:[A-Z][\w-]*\s+){0,4}Sciences)\b",
     re.IGNORECASE,
 )
 _AFFILIATION_NOTE_RE = re.compile(
@@ -398,13 +466,91 @@ def find_reference_markers(
     for pattern, kind in numbered_patterns:
         prefix = "S" if kind.startswith("supplement") else ""
         for match in re.finditer(pattern, text):
-            if kind in {"bracket", "supplement-bracket"} and re.search(
-                r"\bRefs?\.\s*$", text[: match.start()], re.IGNORECASE
+            if (
+                kind == "dotted"
+                and re.search(
+                    r"\b(?:18|19|20)\d{2};\s*\d{1,5}(?:\s*\(\d{1,4}\))?:\s*\d{1,7}\s*[-–−]\s*$",
+                    text[max(0, match.start() - 75) : match.start()],
+                )
+                and re.match(
+                    r"\s+(?:DOI:\s*)?(?:https?://(?:dx\.)?doi\.org/10\.\d{4,9}/|\[\[PDF2ZH_FLOW_\d+\]\])",
+                    text[match.end() : match.end() + 95],
+                    re.I,
+                )
             ):
-                # A supplemental-material note can cite the next reference
-                # before its actual bibliography entry.  Do not let that inline
-                # ``Ref. [29]`` consume the next number in the entry sequence.
+                # A wrapped page range ends before the record's own DOI.
                 continue
+            if (
+                kind == "dotted"
+                and (suffix := re.fullmatch(r"\d{1,2}\s+(\d{1,3})", match[1]))
+                and re.search(
+                    r"(?:\bdoi:\s*|https?://(?:dx\.)?doi\.org/)10\.\d{4,9}/"
+                    r"[\w./;()-]{1,170}[.-]$",
+                    text[max(0, match.start() - 220) : match.start()],
+                    re.I,
+                )
+            ):
+                # In /item.0 42. or /issue-8 16. the first digit belongs to the DOI, not to the
+                # next label. Keep spaces inside genuinely spaced labels.
+                actual = match.re.match(text, match.start(1) + suffix.start(1))
+                if actual:
+                    match = actual
+            if (
+                kind == "dotted"
+                and re.search(
+                    r"(?:(?:\bdoi:\s*|https?://(?:dx\.)?doi\.org/)10\.\d{4,9}/"
+                    r"[\w./;()-]{1,170}\.|:\s*\d{1,6}\s*[-–−])\s*$",
+                    text[max(0, match.start() - 220) : match.start()],
+                    re.I,
+                )
+                and re.match(
+                    r"\s+(?:(?:https?://(?:dx\.)?doi\.org/10\.\d{4,9}/\S+|"
+                    r"\[\[PDF2ZH_FLOW_\d+\]\])\s+(?:PMID:\s*\d{4,12}\s+)?)?"
+                    rf"0*{int(_compact_digits(match[1]))}\.\s+[A-ZÀ-Þ]",
+                    text[match.end() :],
+                )
+            ):
+                # Wrapped locators can end with the next entry's own label,
+                # e.g. ".010. 10." in a DOI or ":547– 58. 58." in pagination.
+                continue
+            if kind == "dotted" and re.match(r"\s+[a-z]", text[match.end() :]):
+                # A spurious inline number can precede the real entry with
+                # the same label. Prefer the later label only if it starts
+                # a surname/initials/year record. Never delete source text.
+                duplicate = re.escape(match[0].strip())
+                if re.search(
+                    rf"(?<!\w){duplicate}\s+[A-ZÀ-Þ][\w'’\-]+\s+[A-Z]{{1,4}}"
+                    r"(?:,\s*[^.?!]{1,220})?\s+\((?:19|20)\d\d\)",
+                    text[match.end() : match.end() + 440],
+                ):
+                    continue
+            if kind in {"bracket", "supplement-bracket"}:
+                # A reference or ordinary prose can itself cite the next
+                # number. An inline comma/semicolon closes that citation, it
+                # cannot introduce an author. Keep looking for the real label.
+                # In IEEE lists a drawn dash can stand for the previous
+                # byline. The text layer then starts with a comma and a
+                # quoted work title. Require its own publication fields.
+                following = text[match.end() : match.end() + 620]
+                repeated_byline = re.match(
+                    r'\s*,\s*(?:“[^“”\[\]]{5,360},”|"[^"\[\]]{5,360},")'
+                    r'\s+[^“”"\[\]]{1,170}?\bvol\.\s*\d+,\s*(?:no\.|pp?\.)\s*\d+',
+                    following,
+                    re.I,
+                )
+                if re.search(
+                    r"\bRefs?\.\s*$", text[: match.start()], re.IGNORECASE
+                ) or (re.match(r"\s*[,，;；]", following) and not repeated_byline):
+                    continue
+                # An explanatory note can cite the next label without
+                # "Ref.". The actual entry must have a later byline.
+                if re.match(
+                    r"\s+(?:and|or|for|in|to|with|is|are)\b", text[match.end() :]
+                ) and re.search(
+                    re.escape(match[0]) + r"\s+(?:[A-Z]\.\s*){1,4}[A-Z][a-z]",
+                    text[match.end() : match.end() + 900],
+                ):
+                    continue
             markers.append(_numbered_marker(match, kind, prefix))
 
     for match in _FORMULA_RE.finditer(text):
@@ -481,12 +627,67 @@ def find_reference_markers(
 
 def is_explanatory_reference_note(text: str) -> bool:
     """Recognize prose notes which occupy a numbered bibliography entry."""
+    if re.match(
+        r"^\s*(?:See|Consult)\s+(?:(?:the|our|online)\s+)?"
+        r"(?:Supplemental|Supplementary)\s+(?:Materials?|Information)\b",
+        text,
+        re.IGNORECASE,
+    ):
+        return True
+    # A numbered endnote can explain a derivation and cite other entries.
+    # Require a sentence opening and a predicate, not just a long title.
+    compact = " ".join(text.split())
+    # Literature comparisons inside an endnote can include explicit
+    # citations with "et al." and several explanatory sentences. Keep
+    # an isolated paper title or a full bibliographic listing protected.
+    if (
+        re.match(
+            r"(?:Two|Three|Several|Multiple|Both|Other|Similar|Previous) "
+            r"[^.!?]{5,145}\b(?:were|have been|had been) (?:previously |recently )?"
+            r"(?:proposed|reported|demonstrated|studied|observed|considered)\b",
+            compact,
+        )
+        and re.search(
+            r"\[\d+(?:\s*[,–-]\s*\d+)*\]\.\s+"
+            r"(?:In (?:the )?(?:work|study|case|analysis) of |In Ref\.|These |However, )",
+            compact,
+        )
+        and len(re.findall(r"\[\d+(?:\s*[,–-]\s*\d+)*\]", compact)) >= 2
+        and not re.search(
+            r"\b(?:doi|arXiv|ISBN)\b|https?://|\((?:19|20)\d\d[a-z]?\)", compact, re.I
+        )
+    ):
+        return True
+    if re.fullmatch(
+        r"(?:These data|This dataset|The data) can be (?:downloaded|obtained) "
+        r"from (?:https?://\S+|\[\[PDF2ZH_FLOW_\d+\]\]|\{v\d+\})"
+        r"(?: \(accessed [A-Za-z0-9 ,/-]{4,38}\))?\.?",
+        compact,
+        re.I,
+    ):
+        return True
     return bool(
         re.match(
-            r"^\s*(?:See|Consult)\s+(?:(?:the|our|online)\s+)?"
-            r"(?:Supplemental|Supplementary)\s+(?:Materials?|Information)\b",
-            text,
-            re.IGNORECASE,
+            r"(?:Note (?:that|this|the|also)|(?:At|In|For|Under) (?:this|these)|"
+            r"This (?:is|can|follows|means|approximation|result|expression)|"
+            r"We (?:use|assume|have|neglect|define|take|find|obtain|note|emphasize)|"
+            r"(?:A|An) (?=[^.!?]{5,90}\b(?:is|can be|has been)\s+"
+            r"(?:parametri[sz]ed|specified|defined|obtained|constructed|determined)\b)|"
+            r"\{v\d+\} (?:is|was|represents|denotes|corresponds to)|"
+            r"The (?=[^.!?]{3,110}\b(?:is|was|can|are|has)\b))\b",
+            compact,
+        )
+        and len(re.findall(r"\b[a-z]{2,}\b", compact)) >= 4
+        and re.search(
+            r"\b(?:is|was|are|can|does|has|would|will|follows|means|we|We|"
+            r"represents|denotes|corresponds)\b",
+            compact,
+        )
+        and not re.search(
+            r"\b(?:doi|arXiv|et al\.|ISBN|https?://)|[“”\"]|"
+            r"\((?:19|20)\d\d[a-z]?\)|\b(?:19|20)\d\d\.?$",
+            compact,
+            re.I,
         )
     )
 
@@ -505,6 +706,12 @@ def reference_entry_score(text: str) -> int:
         r"(?:et\s*(?:\{\s*v\d+\s*\})?\s*al\.?|and\b)",
     )
     if any(re.search(pattern, compact) for pattern in author_patterns):
+        score += 2
+    elif re.match(
+        r"^\d+\.\s+(?:(?:van|de|von|der)\s+)?[A-ZÀ-Þ][\w'’\-]+"
+        r"(?:\s+[A-Z][a-z]+)?\s+[A-Z]{1,4}(?:,|\s+\()",
+        compact,
+    ) and re.search(r"\((?:19|20)\d\d[a-z]?\)\s+[A-Za-z]", compact):
         score += 2
     if re.search(r"(?:19|20)\d{2}", compact):
         score += 1
@@ -638,9 +845,16 @@ def _reference_sequence_is_confident(
 def _reference_region_end(text: str, last_marker: ReferenceMarker) -> int:
     candidates = []
     for pattern in (_INLINE_STOP_RE, _BIOGRAPHY_RE):
-        match = pattern.search(text, last_marker.end)
-        if match:
+        for match in pattern.finditer(text, last_marker.end):
+            if pattern is _INLINE_STOP_RE:
+                # A paper title may begin with "Methods" or "Data
+                # availability". Require its full byline and publication
+                # tail before ignoring an apparent section boundary.
+                title = journal_work_title(text[last_marker.start :])
+                if title and text.startswith(title, match.end()):
+                    continue
             candidates.append(match.start())
+            break
     return min(candidates) if candidates else len(text)
 
 
@@ -737,6 +951,12 @@ def looks_like_author_list(text: str) -> bool:
     compact = re.sub(r"\{\s*v[\d\s]+\s*\}", "", text, flags=re.IGNORECASE)
     compact = re.sub(r"\s+", " ", compact).strip()
     if len(compact) < 8 or _AUTHOR_PROSE_RE.search(compact):
+        return False
+    if re.match(
+        r"^(?:made|fabricated|produced|prepared|developed|carried out|performed) "
+        r"(?:at|in|by|with|using)\b",
+        compact,
+    ):
         return False
     if re.search(r"(?:19|20)\d{2}|https?://|\bdoi\b", compact, re.IGNORECASE):
         return False
@@ -1000,7 +1220,15 @@ def split_named_affiliation_sentence(text: str) -> tuple[str, str] | None:
     if not match:
         return None
     names = match.group("names")
-    if _count_author_names(names) < 1:
+    if _count_author_names(names) < 1 or _author_name_coverage(names) < 0.62:
+        return None
+    # The words "are with" can follow an entire paragraph ending in a
+    # figure label. A sentence, a percentage or a figure reference cannot
+    # be the byline of an affiliation.
+    if re.search(
+        r"\b(?:Figures?|Figs?\.|Tables?)\s*\d|\d\s*%|[a-z]{3,}\.\s+[A-Z][a-z]",
+        names,
+    ) and not _AFFILIATION_RE.search(match["rest"]):
         return None
     return names, match.group("rest")
 
@@ -1089,7 +1317,7 @@ def _affiliation_markers(
     plain_pattern = re.compile(
         r"(?<![\w.])(\d{1,2}|[a-z]\))(?=\s*(?:Department|School|Faculty|"
         r"Institute|Institut|Laboratory|Laboratoire|Center|Centre|College|"
-        r"University|Universit[ée]|Division|Google\s+Research|"
+        r"University|Universit[ée]|Univ\.|Division|Google\s+Research|"
         r"These\s+authors\s+contributed\s+equally|Equal\s+contribution|"
         r"Corresponding\s+authors?|Correspondence|Present\s+address|"
         r"Current\s+address|Also\s+at|Electronic\s+mail|E-?mail))",
@@ -1097,8 +1325,228 @@ def _affiliation_markers(
     )
     for match in plain_pattern.finditer(text):
         markers.append((match.start(), match.end(), match.group(0)))
+    # Numbered address lists also put department names before the keyword.
+    # Complete a *confirmed* series without treating room/postal numbers
+    # or individual numbered headings as new institutions.
+    if len(markers) >= 2:
+        numbers = {int(raw) for _, _, raw in markers if raw.isdecimal()}
+        for match in re.finditer(
+            r"(?<![\w.])(\d{1,2})\s+(?=(?:[A-ZÀ-Þ][\w'’-]+\s+){1,4}"
+            r"(?:Department|School|Faculty|Institute|Laboratory|Research Unit|"
+            r"Center|Centre|University|Hospital|College|Academy)\b)",
+            text,
+        ):
+            n = int(match[1])
+            if n not in numbers and n - 1 in numbers and n + 1 in numbers:
+                markers.append((match.start(1), match.end(1), match[1]))
+                numbers.add(n)
     markers.sort(key=lambda item: item[0])
     return tuple(markers)
+
+
+def _footnote_imprints(text):
+    """Keep only complete book citations within numbered prose footnotes."""
+    if (
+        not re.match(r"^\d{1,3}\s+[A-ZÀ-Þ]", text)
+        or not re.search(r"\{v\d+\}", text)
+        or not re.search(r",\s+(?:1[5-9]|20)\d{2}\)", text)
+    ):
+        return ()
+    record = re.compile(
+        r"(?:^|(?<=[:;]))\s*(?:\d{1,3}\s+)?"
+        r"(?:[A-ZÀ-Þ][\w’'.-]+(?:\s+(?:[A-ZÀ-Þ][\w’'.-]+|van|von|de|der|and)){1,7}"
+        r"(?:,\s*(?:eds?\.|and\s+)?\s*)?){1,4}"
+        r"\s*(?:,\s*)?(?:\{v\d+\}[\w’'.,\s-]{0,65}?){1,6}"
+        r"\(\s*[A-ZÀ-Þ][\w, .'-]{1,55}:\s*[^();]{2,150},\s*(?:1[5-9]|20)\d{2}\)"
+        r"(?:,\s*pp?\.\s*\d+(?:[-–]\d+)?)?[.;]?"
+    )
+    if len(text) > 3600:
+        return ()
+    parts = []
+    last = 0
+    for match in record.finditer(text):
+        if match.start() > last:
+            parts.append(SegmentPart(ROLE_TRANSLATE, text[last : match.start()]))
+        parts.append(SegmentPart(ROLE_PRESERVE, match[0]))
+        last = match.end()
+    if not parts:
+        return ()
+    if last < len(text):
+        remainder = text[last:]
+        parts.append(
+            SegmentPart(
+                ROLE_TRANSLATE if remainder.strip() else ROLE_PRESERVE, remainder
+            )
+        )
+    return tuple(parts)
+
+
+def _numbered_cyrillic_addresses(text, formula_texts):
+    """Split an address block with raised numbers and a terminal e-mail."""
+    if not re.match(r"^1\s+[А-ЯЁ]", text) or not re.search(
+        r"\b(?:университет|институт|академия|центр)\b", text, re.I
+    ):
+        return ()
+    contact = re.search(r"\s+E-?mail:\s+\S+@\S+\s*$", text, re.I)
+    if not contact:
+        return ()
+    markers = list(
+        re.finditer(
+            r"(?:^|(?<=\s))(\d{1,2}|\{v(\d+)\})\s+(?=[А-ЯЁ])", text[: contact.start()]
+        )
+    )
+    if len(markers) < 2:
+        return ()
+    parts = []
+    for n, marker in enumerate(markers):
+        label = marker[1]
+        if marker[2]:
+            if int(marker[2]) >= len(formula_texts):
+                return ()
+            label = formula_texts[int(marker[2])]
+        if label != str(n + 1):
+            return ()
+        end = markers[n + 1].start() if n + 1 < len(markers) else contact.start()
+        phrase = text[marker.end() : end]
+        if "," not in phrase or len(re.findall(r"[а-яё]{3,}", phrase)) < 2:
+            return ()
+        parts.extend(
+            (
+                SegmentPart(ROLE_PRESERVE, marker[0], break_before=n > 0),
+                SegmentPart(ROLE_TRANSLATE, phrase),
+            )
+        )
+    parts.append(SegmentPart(ROLE_PRESERVE, text[contact.start() :], break_before=True))
+    return tuple(parts)
+
+
+def _credit_role_parts(text):
+    """Keep names verbatim after an explicit CRediT role, even for a single name."""
+    label = re.match(
+        r"^\s*(?:Conceptualization|Data curation|Formal analysis|Funding acquisition|"
+        r"Investigation|Methodology|Project administration|Resources|Software|"
+        r"Supervision|Validation|Visualization|Writing\s*[–—-]\s*(?:original draft|review (?:&|and) editing))\s*:",
+        text,
+        re.I,
+    )
+    if not label or len(text) > 1000:
+        return ()
+    names = text[label.end() :].strip().rstrip(".")
+    people = re.split(r",\s*|\s+and\s+", names)
+    if not people or any(
+        not 2 <= len(person.split()) <= 7
+        or not all(
+            re.fullmatch(r"(?:[A-ZÀ-Þ][\w'’.-]*|de|del|van|der|von|da)", word)
+            for word in person.split()
+        )
+        for person in people
+    ):
+        return ()
+    return (
+        SegmentPart(ROLE_TRANSLATE, label[0]),
+        SegmentPart(ROLE_PRESERVE, text[label.end() :]),
+    )
+
+
+def _inline_postal_roles(text):
+    """Recognize consecutively numbered affiliations starting with a job title."""
+    if not re.match(r"^\s*1\s+[A-Z]", text) or not re.search(
+        r"\b(?:Consultant|Assistant|Analyst|Researcher)\b", text
+    ):
+        return ()
+    markers = list(re.finditer(r"(?:^|(?<=,))\s*(\d{1,2})\s+(?=[A-Z])", text))
+    if not 2 <= len(markers) <= 12 or any(
+        int(m[1]) != i for i, m in enumerate(markers, 1)
+    ):
+        return ()
+    parts = []
+    institutions = 0
+    for i, m in enumerate(markers):
+        body = text[
+            m.end() : markers[i + 1].start() if i + 1 < len(markers) else len(text)
+        ]
+        first = body.partition(",")[0]
+        if body.count(",") < 2 or not (
+            _AFFILIATION_RE.search(first)
+            or re.fullmatch(
+                r"(?:[A-Z][a-z]+\s+){0,4}(?:Consultant|Assistant|Analyst|Researcher)",
+                first,
+            )
+        ):
+            return ()
+        institutions += bool(_AFFILIATION_RE.search(first))
+        parts.extend(
+            (SegmentPart(ROLE_PRESERVE, m[0]), SegmentPart(ROLE_AFFILIATION, body))
+        )
+    return tuple(parts) if institutions else ()
+
+
+def _physical_front_matter_rows(segment: SourceSegment, formula_texts: Sequence[str]):
+    """Keep journal dates and consecutive numbered addresses on their own rows."""
+    text = segment.text
+    if not (
+        segment.page_index == 0
+        and segment.region_kind == "plain text"
+        and segment.page_height > 0
+        and segment.y0 > 0.48 * segment.page_height
+        and 0 < segment.size <= 0.019 * segment.page_height
+        and 0 < len(segment.break_offsets) <= 30
+        and len(text) <= 3000
+    ):
+        return ()
+    mixed = _inline_postal_roles(text)
+    if mixed:
+        return mixed
+    starts = [0, *(p for p in segment.break_offsets if 0 < p < len(text))]
+    if len(starts) < 2 or starts != sorted(set(starts)):
+        return ()
+    if text.lstrip().startswith("Received:"):
+        date = r"\d{1,2}\s+[A-Z][a-z]{2,9}\s+(?:19|20)\d{2}"
+        event = rf"(?:Received|Discussion started|Revised|Accepted|Published):\s*{date}"
+        rows = [text[i:j] for i, j in zip(starts, [*starts[1:], len(text)])]
+        if all(
+            re.fullmatch(rf"\s*{event}(?:\s*[–-]\s*{event})*\s*", row) for row in rows
+        ):
+            return tuple(
+                SegmentPart(ROLE_TRANSLATE, row, break_before=i > 0)
+                for i, row in enumerate(rows)
+            )
+        return ()
+    if not re.match(r"\s*(?:1(?!\d)|\{v\d+\})", text) or not looks_like_affiliation(
+        text
+    ):
+        return ()
+    boundaries = []
+    for start in starts:
+        pos = start + len(text[start:]) - len(text[start:].lstrip())
+        marker = _FORMULA_RE.match(text, pos)
+        if marker:
+            number = _formula_marker_number(marker, formula_texts)
+        else:
+            marker = re.compile(r"\d{1,2}(?!\d)").match(text, pos)
+            number = int(marker[0]) if marker else None
+        if (
+            not marker
+            or number is None
+            or not re.match(r"\s*[A-ZÀ-Þ]", text[marker.end() :])
+        ):
+            continue
+        if number != len(boundaries) + 1:
+            return ()
+        boundaries.append((start, marker.end()))
+    if len(boundaries) < 2 or boundaries[0][0] != 0:
+        return ()
+    parts = []
+    evidence = 0
+    for i, (start, end) in enumerate(boundaries):
+        stop = boundaries[i + 1][0] if i + 1 < len(boundaries) else len(text)
+        body = text[end:stop]
+        if len(body) < 12 or "," not in body or _AUTHOR_PROSE_RE.search(body):
+            return ()
+        evidence += bool(_AFFILIATION_RE.search(body))
+        parts.append(SegmentPart(ROLE_PRESERVE, text[start:end], break_before=i > 0))
+        parts.append(SegmentPart(ROLE_AFFILIATION, body))
+    return tuple(parts) if evidence >= max(2, len(boundaries) // 2) else ()
 
 
 def _affiliation_parts(
@@ -1136,6 +1584,15 @@ def restore_affiliation_breaks(
     source_text: str, translated_text: str, formula_texts: Sequence[str] = ()
 ) -> str:
     source_markers = _affiliation_markers(source_text, formula_texts)
+    if len(source_markers) == 1:
+        start, _, raw = source_markers[0]
+        if (
+            raw.isdecimal()
+            and not source_text[:start].strip()
+            and re.match(r"^\s*[\u3400-\u9fffA-Za-z]", translated_text)
+            and not translated_text.lstrip().startswith(raw)
+        ):
+            return raw + " " + translated_text.lstrip()
     if len(source_markers) < 2:
         return translated_text
     positions: list[int] = []
@@ -1216,21 +1673,197 @@ class DocumentTranslationPolicy:
     ) -> SegmentPlan:
         text = segment.text
         stripped = text.strip()
+        # Some collaborations are credited on a short, centered line
+        # between a multi-line byline and the numbered affiliations.
+        # Keep the original spelling in the author block only.
+        if (
+            protect_authors
+            and segment.page_index == 0
+            and segment.region_kind in {"", "plain text"}
+            and 0 < segment.size < segment.page_height * 0.018
+            and segment.y0 >= segment.page_height * 0.64
+            and segment.y1 - segment.y0 <= 1.35 * segment.size
+            and 0 < segment.x1 - segment.x0 < 0.52 * segment.page_width
+            and abs(segment.x0 + segment.x1 - segment.page_width) <= 1.5 * segment.size
+            and re.fullmatch(
+                r"\((?:[A-Z][a-zA-Z0-9-]{1,24}\s+){1,3}"
+                r"(?:Collaboration|Consortium|AI Quantum|Quantum AI)\)",
+                stripped,
+            )
+        ):
+            return SegmentPlan(segment, (SegmentPart(ROLE_PRESERVE, text),))
+        if segment.region_kind == "formula_prose" and re.fullmatch(
+            r"(?:cm|mm|nm|µm|μm|m|km|ms|µs|μs|ns|ps|Hz|kHz|MHz|GHz|dB|dBm|Ω)[.,]?",
+            stripped,
+        ):
+            # A small inline image can contain the first half of a unit
+            # (e.g. the ohm and product dot before cm). Never respell the
+            # remaining unit as a separate word or translated sentence.
+            return SegmentPlan(segment, (SegmentPart(ROLE_PRESERVE, text),))
+        if segment.region_kind in {"plain text", ""}:
+            if is_incomplete_author_list(text):
+                return SegmentPlan(segment, (SegmentPart(ROLE_PRESERVE, text),))
+            if is_resolved_vancouver_fragment(text):
+                return SegmentPlan(segment, (SegmentPart(ROLE_PRESERVE, text),))
+            if role_parts := _credit_role_parts(text):
+                return SegmentPlan(segment, role_parts)
         if (
             not stripped
+            or re.fullmatch(
+                r"PACS(?: numbers?)?:\s*\d{2}\.\d{2}\.[A-Za-z+-]{2}"
+                r"(?:\s*[,;]\s*\d{2}\.\d{2}\.[A-Za-z+-]{2})*\.?",
+                stripped,
+            )
+            or re.fullmatch(
+                r"https?://(?:dx\.)?doi\.org/10\.\d{4,9}/[^\s\[\]]{2,200}"
+                r"\.?\s+\[pp?\.?\s*\d{1,4}(?:[-–]\d{1,4})?\]",
+                stripped,
+                re.I,
+            )
             or is_stoichiometric_fragment(text, formula_texts)
+            or _is_grant_recipient_list(stripped)
+            or (
+                segment.page_height > 0
+                and segment.y1 < segment.page_height * 0.1
+                and re.match(
+                    r"Authorized\s+licensed\s+use\s+limited\s+to:", stripped, re.I
+                )
+                and re.search(
+                    r"\bDownloaded\s+on\b.*\bRestrictions\s+apply\b", stripped, re.I
+                )
+            )
             or (
                 segment.region_kind == "table_cell"
-                and is_table_function_call(text, formula_texts)
+                and (
+                    is_table_function_call(text, formula_texts)
+                    or re.fullmatch(
+                        r"[A-Z]{2,6}(?:core|top|base)[–-][A-Z]{2,6}", stripped
+                    )
+                    or re.fullmatch(
+                        r"\([A-Z][A-Z0-9-]{2,24};\s+[A-Z][A-Za-z-]{2,35},"
+                        r"\s+(?:19|20)\d{2}[a-z]?\)",
+                        stripped,
+                    )
+                    # A model or material acronym with a mixed-case suffix
+                    # is a sample identifier, e.g. ligand-coated metal clusters.
+                    or re.fullmatch(r"[A-Z]{2,9}-[A-Z][a-z][A-Z]{2,6}s?", stripped)
+                    # Preserve a complete romanization/Chinese label pair.
+                    # A description, separate phrase or unit must still translate.
+                    or re.fullmatch(r"[a-z]{3,26}[\u3400-\u9fff]{2,8}", stripped)
+                )
             )
         ):
             return SegmentPlan(segment, (SegmentPart(ROLE_PRESERVE, text),))
 
+        if segment.region_kind in {"plain text", "footnote"} and (
+            segment.page_height > 0
+            and segment.y0 < 0.43 * segment.page_height
+            and 0 < segment.size < 0.012 * segment.page_height
+        ):
+            citations = _footnote_imprints(text)
+            if citations:
+                return SegmentPlan(segment, citations)
+        if segment.page_index in (0, 1) and re.match(r"^Citation:\s+", text):
+            record = re.fullmatch(
+                r"(Citation:\s+[A-ZÀ-Þ][^:;]{3,360}\s+\((?:19|20)\d\d\)\s+)"
+                r"(.{7,300}?)"
+                r"([.?!]\s+PLoS\s+ONE\s+\d{1,3}\(\d{1,2}\):\s*e\d{5,9}\.\s+"
+                r"https?://doi\.org/10\.1371/journal\.\s*pone\.\d{5,9})"
+                r"(\s+(?:Academic )?Editor:\s+.*)?\s*",
+                text,
+                re.I,
+            )
+            if record:
+                parts = [
+                    SegmentPart(ROLE_PRESERVE, record[1]),
+                    SegmentPart(ROLE_TRANSLATE, record[2]),
+                    SegmentPart(
+                        ROLE_PRESERVE,
+                        text[
+                            record.end(2) : record.start(4) if record[4] else len(text)
+                        ],
+                    ),
+                ]
+                if record[4]:
+                    parts.append(
+                        SegmentPart(ROLE_TRANSLATE, record[4], break_before=True)
+                    )
+                return SegmentPlan(segment, tuple(parts))
+        if segment.region_kind in {"", "plain text"}:
+            addresses = _numbered_cyrillic_addresses(text, formula_texts)
+            if addresses:
+                return SegmentPlan(segment, addresses)
         credits = split_panel_credits(text)
         if credits:
             prefix, names = credits
             parts = (SegmentPart(ROLE_TRANSLATE, prefix),) if prefix else ()
             return SegmentPlan(segment, parts + (SegmentPart(ROLE_PRESERVE, names),))
+
+        if segment.region_kind == "footnote":
+            # A quoted bibliographic aside can contain abbreviated journals
+            # and individual initials. Translate the surrounding note and
+            # quoted work title without splitting a German journal at "d.".
+            citation = re.fullmatch(
+                r"(?P<note>.{12,2000}?[.?!][”\x22]?)(?P<open>\s*\(\s*[“\x22]\s*)"
+                r"(?P<title>[^“”\x22]{6,260}?)(?P<meta>,?[”\x22],?\s+"
+                r"(?:[A-Za-zÀ-öø-ÿ]{1,24}\.\s+){2,10}\d{1,4}\s+"
+                r"\((?:18|19|20)\d{2}\),\s+pp?\.\s+\d+(?:[-–]\d+)?)"
+                r"(?P<extra>,\s+(?:reprinted|translated|published)\s+in\s+[^()]{3,140})?"
+                r"(?P<end>[.]?\)\s*)",
+                text,
+            )
+            if citation:
+                parts = tuple(
+                    SegmentPart(
+                        (
+                            ROLE_TRANSLATE
+                            if key in {"note", "title", "extra"}
+                            else ROLE_PRESERVE
+                        ),
+                        value,
+                    )
+                    for key, value in citation.groupdict().items()
+                    if value
+                )
+                return SegmentPlan(segment, parts)
+            # A narrative note may open with a short list of bibliographic
+            # pointers before a discussion. Never route the entire discussion
+            # through the title-only reference handler.
+            if (
+                re.match(r"^\s*\d{1,3}[A-Z]", text)
+                and "@" not in text
+                and not _AFFILIATION_NOTE_RE.search(text)
+                and not looks_like_affiliation(text)
+                and len(
+                    re.findall(
+                        r"\b(?:the|this|these|that|which|not|with|from|as|will|by|whereas|for|of)\b",
+                        text,
+                        re.I,
+                    )
+                )
+                >= 6
+            ):
+                prose = re.search(
+                    r"\b(?:18|19|20)\d{2}\.\s+(?=(?:For|The|This|These|Here|See)\s+)",
+                    text,
+                )
+                if prose and len(text) - prose.end() >= 80:
+                    return SegmentPlan(
+                        segment,
+                        (
+                            SegmentPart(ROLE_PRESERVE, text[: prose.end()]),
+                            SegmentPart(ROLE_TRANSLATE, text[prose.end() :]),
+                        ),
+                    )
+                return SegmentPlan(segment, (SegmentPart(ROLE_TRANSLATE, text),))
+
+        if protect_authors and self.last_reference_number is None:
+            journal_rows = _physical_front_matter_rows(segment, formula_texts)
+            if journal_rows:
+                return SegmentPlan(segment, journal_rows)
+
+        if segment.region_kind == "centered_affiliation":
+            return SegmentPlan(segment, (SegmentPart(ROLE_AFFILIATION, text),))
 
         if segment.region_kind == "publisher_text":
             citation = re.match(r"\s*To cite this article:\s*", text)
@@ -1245,6 +1878,61 @@ class DocumentTranslationPolicy:
             return SegmentPlan(segment, (SegmentPart(ROLE_TRANSLATE, text),))
 
         if (
+            segment.page_index == 0
+            and re.match(r"^(?:Academic |Handling )?Editor:\s+\S", stripped, re.I)
+            and looks_like_affiliation(stripped)
+        ):
+            # A person followed by their institution is a single editorial
+            # field. The byline heuristic can otherwise split a university
+            # name in half and force two rows into one line of space.
+            return SegmentPlan(segment, (SegmentPart(ROLE_TRANSLATE, text),))
+
+        if segment.region_kind == "dated_reference":
+            span = boxed_date_title(text)
+            if span:
+                start, end = span
+                title = text[start:end]
+                software = (
+                    re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{2,38}", title)
+                    and re.search(r"github\.com/|pypi\.org/|cran\.", text[end:], re.I)
+                ) or (
+                    re.fullmatch(
+                        r"[A-Za-z0-9][\w.-]{1,43}/[A-Za-z0-9][\w.-]{1,78}", title
+                    )
+                    and re.search(r"Zenodo|github\.com/|gitlab\.com/", text[end:], re.I)
+                    and re.search(r"[_\d-]", title)
+                )
+                return SegmentPlan(
+                    segment,
+                    (
+                        SegmentPart(ROLE_PRESERVE, text[:start]),
+                        SegmentPart(
+                            ROLE_PRESERVE if software else ROLE_TRANSLATE, title
+                        ),
+                        SegmentPart(ROLE_PRESERVE, text[end:]),
+                    ),
+                )
+        if segment.region_kind == "hanging_reference":
+            span = hanging_work_title(text)
+            if span:
+                start, end = span
+                title = text[start:end]
+                # A title consisting solely of a mixed-case package ID
+                # has no translatable words. Keep explanations after a
+                # colon or any surrounding prose on the translation path.
+                identifier = re.fullmatch(r"[A-Za-z]+[a-z][A-Z][A-Za-z0-9]+", title)
+                return SegmentPlan(
+                    segment,
+                    (
+                        SegmentPart(ROLE_PRESERVE, text[:start]),
+                        SegmentPart(
+                            ROLE_PRESERVE if identifier else ROLE_TRANSLATE, title
+                        ),
+                        SegmentPart(ROLE_PRESERVE, text[end:]),
+                    ),
+                )
+
+        if (
             segment.region_kind == RUNNING_HEADER_REGION_KIND
             or is_running_header_segment(segment)
         ):
@@ -1253,6 +1941,49 @@ class DocumentTranslationPolicy:
         # Captions, table notes and recovered contents entries are semantic
         # prose.  Incidental Title Case phrases must not trigger author-name
         # heuristics; "References" in a contents row is not a bibliography.
+        if segment.region_kind == "table_cell" and formula_texts:
+            # Tabulated area/volume bins can have a raised exponent and
+            # their closing parenthesis in a single separate font run.
+            area = re.fullmatch(
+                r"\s*\(\s*[<>≤≥]?\s*\d+(?:\.\d+)?(?:\s*[-–−]\s*\d+(?:\.\d+)?)?"
+                r"\s*[cmk]?m\{v(\d+)\}\s*",
+                text,
+            )
+            if (
+                area
+                and int(area[1]) < len(formula_texts)
+                and re.fullmatch(r"[23]\)", formula_texts[int(area[1])])
+            ):
+                return SegmentPlan(segment, (SegmentPart(ROLE_PRESERVE, text),))
+        if segment.region_kind == "table_footnote":
+            label = re.match(r"^\s*Symmetry codes?:\s*", text, re.I)
+            if label and re.fullmatch(
+                r"(?:\([ivxl]{1,6}\)\s*\{v\d+\}\s*,\s*\{v\d+\}\s*,\s*"
+                r"\{v\d+\}[.;]?\s*){2,}",
+                text[label.end() :],
+            ):
+                return SegmentPlan(
+                    segment,
+                    (
+                        SegmentPart(ROLE_TRANSLATE, label[0]),
+                        SegmentPart(ROLE_PRESERVE, text[label.end() :]),
+                    ),
+                )
+            software = re.match(r"^(?:Computer programs|Software used):\s*", text, re.I)
+            if software:
+                tail = text[software.end() :]
+                if (
+                    len(_FORMULA_RE.findall(tail)) >= 3
+                    and len(re.findall(r"\b(?:19|20)\d{2}\b", tail)) >= 2
+                    and not re.search(r"\b[a-z]{5,}\b", tail)
+                ):
+                    return SegmentPlan(
+                        segment,
+                        (
+                            SegmentPart(ROLE_TRANSLATE, software[0]),
+                            SegmentPart(ROLE_PRESERVE, tail),
+                        ),
+                    )
         if (
             segment.region_kind in _TRANSLATABLE_CAPTION_REGION_KINDS
             or segment.region_kind == "toc_entry"
@@ -1260,6 +1991,18 @@ class DocumentTranslationPolicy:
             return SegmentPlan(segment, (SegmentPart(ROLE_TRANSLATE, text),))
 
         if segment.region_kind == "title":
+            if _REFERENCE_HEADING_RE.fullmatch(stripped):
+                # A detected section title still identifies the following
+                # records, including short lists led by an agency report.
+                self.pending_reference_heading = 3
+                return SegmentPlan(segment, (SegmentPart(ROLE_TRANSLATE, text),))
+            # A numbered section can be just the name of a software model.
+            # Never pass through an ordinary heading or an explanation after it.
+            if re.fullmatch(
+                r"\d{1,2}(?:\.\d{1,2}){0,3}\.?\s+[A-Za-z]+[a-z][A-Z][A-Za-z0-9]+",
+                stripped,
+            ):
+                return SegmentPlan(segment, (SegmentPart(ROLE_PRESERVE, text),))
             badge = _PUBLICATION_BADGE_PREFIX_RE.match(text)
             badge_text_end = len(badge.group(0).rstrip()) if badge is not None else -1
             badge_has_source_break = badge_text_end in segment.break_offsets or (
@@ -1305,6 +2048,90 @@ class DocumentTranslationPolicy:
         heading_prefix = _REFERENCE_HEADING_RE.match(text)
         heading_hint = self.pending_reference_heading > 0 or heading_prefix is not None
 
+        if segment.region_kind in {"", "plain text"}:
+            if (
+                segment.page_height > 0
+                and segment.y0 > 0.60 * segment.page_height
+                and re.match(r"^[A-Z]\.\s*(?:[A-Z]\.\s*)?[A-Z]", stripped)
+                and "[[PDF2ZH_FLOW_" not in text
+                and len(re.findall(r"\b[A-Z]\.\s+[A-Z][a-z]", text)) >= 3
+            ):
+                # A continued author list can fill the first block on the
+                # final page, with the next numbered item in another column.
+                # Require both a final named author and a complete locator.
+                tail = re.fullmatch(
+                    r"[^;!?]{8,900},\s+and\s+(?:[A-Z]\.\s*){1,4}"
+                    r"[A-Z][\w’'-]+,\s+(?P<title>[A-Z][^;!?]{10,400}),\s+"
+                    r"arXiv:\d{4}\.\d{4,5}(?:v\d+)?\.?\s*",
+                    text,
+                )
+                if tail:
+                    start, end = tail.span("title")
+                    return SegmentPlan(
+                        segment,
+                        (
+                            SegmentPart(ROLE_PRESERVE, text[:start]),
+                            SegmentPart(ROLE_TRANSLATE, text[start:end]),
+                            SegmentPart(ROLE_PRESERVE, text[end:]),
+                        ),
+                    )
+            if segment.page_height > 0 and segment.y0 > 0.6 * segment.page_height:
+                divided = split_terminal_column(text, formula_texts)
+                if divided:
+                    parts = []
+                    for idx, (start, left, right) in enumerate(divided):
+                        end = (
+                            divided[idx + 1][0] if idx + 1 < len(divided) else len(text)
+                        )
+                        if left > start:
+                            parts.append(
+                                SegmentPart(
+                                    ROLE_PRESERVE,
+                                    text[start:left],
+                                    break_before=idx > 0,
+                                )
+                            )
+                        if right > left:
+                            parts.append(SegmentPart(ROLE_TRANSLATE, text[left:right]))
+                        if end > right:
+                            parts.append(SegmentPart(ROLE_PRESERVE, text[right:end]))
+                    return SegmentPlan(segment, tuple(parts))
+            spans = author_date_title_spans(text, following_heading=heading_hint)
+            if any(
+                re.search(r"\s+\((?:18|19|20)\d{2}[a-z]?\)\.\s+", text[left:right])
+                for _, left, right in spans
+            ):
+                spans = []
+            if not spans:
+                spans = mixed_author_date_titles(text, segment.break_offsets)
+            if not spans:
+                spans = comma_date_titles(text, segment.break_offsets, formula_texts)
+            if not spans:
+                spans = colon_reference_spans(
+                    text, following_heading=heading_hint, formulas=formula_texts
+                )
+            if spans:
+                parts = []
+                for index, (start, left, right) in enumerate(spans):
+                    end = spans[index + 1][0] if index + 1 < len(spans) else len(text)
+                    if start < left:
+                        parts.append(
+                            SegmentPart(
+                                ROLE_PRESERVE, text[start:left], break_before=index > 0
+                            )
+                        )
+                    title = text[left:right]
+                    role = (
+                        ROLE_PRESERVE
+                        if re.fullmatch(r"\[\[PDF2ZH_FLOW_\d+\]\]", title)
+                        else ROLE_TRANSLATE
+                    )
+                    parts.append(SegmentPart(role, title))
+                    if right < end:
+                        parts.append(SegmentPart(ROLE_PRESERVE, text[right:end]))
+                self.pending_reference_heading = 2
+                return SegmentPlan(segment, tuple(parts))
+
         in_named_prose_section = self.pending_named_prose_segments > 0
         if _SECTION_STOP_RE.match(stripped):
             self.pending_reference_heading = 0
@@ -1349,6 +2176,10 @@ class DocumentTranslationPolicy:
             and not in_named_prose_section
             and not heading_hint
             and self.last_reference_number is None
+            # A book publisher can contain "University" after an initials
+            # byline. Let an explicit opening citation label reach the
+            # sequence and publication checks before assuming an address.
+            and not re.match(r"^\s*[\[［]\s*[Ss]?\d{1,4}\s*[\]］]", text)
             and (
                 split_author_affiliation(text) is not None
                 or looks_like_author_list(text)
@@ -1416,6 +2247,27 @@ class DocumentTranslationPolicy:
                         ROLE_PRESERVE
                         if reference_entry_score(prefix) >= 3
                         or is_publication_catalogue(prefix)
+                        or (
+                            preceding_reference_number is not None
+                            and region.markers[0].number
+                            == preceding_reference_number + 1
+                            and region.markers[0].prefix == preceding_reference_prefix
+                            and re.fullmatch(
+                                r"\s*(?:ph|mat|ex|th|lat|dyn|qc|sci|ao|dis-nn)\]"
+                                r"\s*\((?:19|20)\d\d[a-z]?\)\.\s*",
+                                prefix,
+                            )
+                        )
+                        or (
+                            preceding_reference_number is not None
+                            and region.markers[0].number
+                            == preceding_reference_number + 1
+                            and re.fullmatch(
+                                r"\s*[a-z]{2,18}\s+\d{1,5},\s+\d{1,9}\s+"
+                                r"\((?:19|20)\d\d\)\.\s*",
+                                prefix,
+                            )
+                        )
                         else ROLE_TRANSLATE
                     )
                 )
@@ -1428,14 +2280,21 @@ class DocumentTranslationPolicy:
                 )
                 entry = text[marker.start : next_start]
                 if is_explanatory_reference_note(text[marker.end : next_start]):
+                    body_start = marker.end
+                    if re.fullmatch(r"\d{1,4}\.", text[marker.start : marker.end]):
+                        # Translators strip a leading blank. Keep the source
+                        # separator with the numbered label, as in an ordinary
+                        # reference, so the first translated word stays clear.
+                        while body_start < next_start and text[body_start] in " \t":
+                            body_start += 1
                     parts.extend(
                         (
                             SegmentPart(
                                 ROLE_PRESERVE,
-                                text[marker.start : marker.end],
+                                text[marker.start : body_start],
                                 break_before=index > 0 or bool(prefix.strip()),
                             ),
-                            SegmentPart(ROLE_TRANSLATE, text[marker.end : next_start]),
+                            SegmentPart(ROLE_TRANSLATE, text[body_start:next_start]),
                         )
                     )
                     continue

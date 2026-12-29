@@ -42,10 +42,16 @@ from pdf2zh.codex_errors import (
 from pdf2zh.source_segmentation import (
     catalog_abbreviation_spans,
     chemical_abbreviation_spans,
+    internal_punctuation_spans,
     scientific_sentence_parts,
     safe_chunk_boundary,
 )
 from pdf2zh.config import ConfigManager
+from pdf2zh.journal_references import (
+    is_incomplete_author_list,
+    journal_work_title,
+    numbered_series_title,
+)
 from pdf2zh import openai_access
 from pdf2zh.line_breaking import CJK_PROHIBITED_LINE_START, is_protected_literal_only
 from pdf2zh.translation_quality import (
@@ -66,11 +72,17 @@ from pdf2zh.translation_quality import (
     is_spectroscopy_peak_list,
     is_reaction_condition_label,
     is_measurement_unit_fragment,
+    is_measurement_gap,
+    measurement_bindings,
+    normalize_measurement_closers,
+    chronological_measurement_pair,
+    reordered_measurement_groups,
     chemical_formula_elements,
     is_math_expression_only,
     is_assay_measurement_label,
     has_detached_norm_relation,
     has_suspicious_english_residue,
+    has_unexpected_script_in_chinese,
     has_suspicious_reference_title_residue,
     has_unchanged_reference_title_fragment,
     has_unchanged_translatable_english,
@@ -1295,7 +1307,75 @@ class ScientificTranslator(BaseTranslator):
             raise TranslationAbortedError("Translation cancelled.")
 
     @staticmethod
-    def _scientific_fidelity_hint() -> str:
+    def _scientific_fidelity_hint(texts=()) -> str:
+        context = " ".join(texts)
+        terms = []
+        if re.search(r"[А-Яа-яЁё]{3,}", context):
+            terms.append(
+                "Keep a Cyrillic name or its transliteration whole. Never join a "
+                "Chinese transliteration to a fragment of a Cyrillic word."
+            )
+        if re.search(r"\bflux\s+qubits?\b", context, re.I):
+            terms.append("For flux qubit, use 磁通量子比特 in Chinese.")
+        if re.search(r"\becho\b", context, re.I):
+            terms.append(
+                "Echo as a measured signal or a coherence time in a physics "
+                "table (including echo followed by microseconds) means 回波."
+            )
+        if re.search(r"\bplane[- ]breaking\s+packaging\b", context, re.I):
+            terms.append(
+                "In electronic packaging, plane breaking means going beyond "
+                "planar wiring constraints (突破平面布线限制), not physical damage."
+            )
+        if re.search(r"\bboss\s+extruders?\b", context, re.I):
+            terms.append(
+                "When the boss extruder is a fitted component of a package, "
+                "translate it consistently as 凸台挤出件, not a manufacturing machine."
+            )
+        if re.search(r"\b(?:qubit|resonator|cavity)\s+Q\b", context, re.I):
+            terms.append(
+                "In qubit and resonator measurements Q's (even when the apostrophe "
+                "is a formula token) are quality factors (品质因数), not counts."
+            )
+        if re.search(r"\bman\.?\s*\(step\s+\d+", context, re.I):
+            terms.append(
+                "In method tables contrasting 'man (step n)' and 'auto', the "
+                "abbreviations mean 手动 and 自动."
+            )
+        if re.search(r"\b(?:fluxonium|ﬂuxonium|transmon)s?\b", context, re.I):
+            terms.append(
+                "Keep the circuit-family names fluxonium and transmon in Latin letters "
+                "throughout prose, captions and headings. A flux qubit is 磁通量子比特, "
+                "a flux quantum is 磁通量子, and a fluxonium qubit is fluxonium 量子比特. "
+                "Retain distinct physical meanings in the same sentence."
+            )
+        if re.search(r"\bairbridges?\b", context, re.I) and re.search(
+            r"\b(?:CPW|resonators?|microwave|transmission line)\b", context, re.I
+        ):
+            terms.append("Translate a superconducting microwave airbridge as 空气桥.")
+        if re.search(r"\b(?:precuneus|gyrus|cuneus|brain structure)\b", context, re.I):
+            terms.append(
+                "This is a neuroimaging table. Use compact anatomical names. "
+                "The column Sphere containing L/R is 半球. Maxima above x y z "
+                "denotes peak coordinates. Keep condition abbreviations and "
+                "laterality distinct. Do not translate the letters L or R."
+            )
+        if any(
+            re.search(
+                r"(?:\b(?:of|with)\s+(?:width|length|size|diameter|height|thickness|resistivity)"
+                r"|\b(?:from|given by|equal to|defined as)\s*\.)\s*$",
+                s,
+                re.I,
+            )
+            for s in texts
+        ):
+            terms.append(
+                "Some fragments abut a fixed inline image containing a formula. If a value "
+                "is not written, keep the translated phrase open at its right edge. For "
+                "example, a trailing 'of width' should end with 宽度为 and 'is found from .' "
+                "should end with 可由下式求得. Never supply an ellipsis, an unknown number, "
+                "or an invented symbol for a missing operand."
+            )
         return (
             "Preserve every measured quantity, qualifier, condition, and citation, "
             "including bare numbered citations such as [12]. "
@@ -1373,6 +1453,7 @@ class ScientificTranslator(BaseTranslator):
             "appropriate to the scientific context. "
             "Preserve coined circuit names such as transmon and fluxonium in "
             "Latin spelling; transmon does not mean 跨能级. "
+            f"{' '.join(terms)} "
             "If a prose fragment introduces a following displayed expression, "
             "for example by ending with 'computing the subgradient of', leave "
             "the expression outside the translation and write a natural lead-in "
@@ -1419,7 +1500,7 @@ class ScientificTranslator(BaseTranslator):
             "Preserve authors, journal and conference names, publishers, institutions, "
             "years, volume and issue numbers, pages, DOI, URL, ISBN, and reference labels "
             "exactly.\n"
-            f"{self._scientific_fidelity_hint()}\n"
+            f"{self._scientific_fidelity_hint([text])}\n"
             f"{completeness_requirement}"
             "- Do not add explanations, comments, or code fences.\n"
         )
@@ -1459,7 +1540,7 @@ class ScientificTranslator(BaseTranslator):
             "only the cited work title and preserve all authors, venues, publishers, "
             "institutions, dates, volume/issue/page fields, DOI, URL, ISBN, and labels "
             "exactly. Preserve every [[PDF2ZH_FLOW_N]] layout token exactly once and "
-            f"in source order. {self._scientific_fidelity_hint()}{completeness_requirement}"
+            f"in source order. {self._scientific_fidelity_hint(texts)}{completeness_requirement}"
             f"There are exactly {len(texts)} items. Return exactly {len(texts)} "
             "translated strings in ascending `index` order. Do not merge, drop, "
             "or reorder items.\n\n"
@@ -1517,10 +1598,15 @@ class ScientificTranslator(BaseTranslator):
                 and any(character.isalpha() for character in suffix)
                 and suffix.upper() == suffix
             )
-            # The e in an e-mail label can directly follow a protected
-            # envelope icon. The label is prose, not an atom like x_i.
+            # Both an e-mail label after a protected envelope and a
+            # parenthesized e.g./i.e. can touch a glyph. The initial is
+            # part of the phrase and must not reappear beside its translation.
             if short_identifier_suffix and not (
-                suffix in {"E", "e"} and re.match(r"-mail\s*:", text[suffix_end:], re.I)
+                suffix in {"E", "e"}
+                and re.match(r"-mail\s*:", text[suffix_end:], re.I)
+                or re.match(
+                    r"(?:e\.\s*g|i\.\s*e)\.(?![A-Za-z])", text[token_end:], re.I
+                )
             ):
                 end = suffix_end
 
@@ -1635,6 +1721,8 @@ class ScientificTranslator(BaseTranslator):
             cache_payload["chemical_abbreviation_chunking"] = "v1"
         if catalog_abbreviation_spans(source):
             cache_payload["catalog_abbreviation_chunking"] = "v1"
+        if internal_punctuation_spans(source):
+            cache_payload["internal_punctuation_chunking"] = "v1"
         payload = json.dumps(
             cache_payload,
             ensure_ascii=True,
@@ -1699,6 +1787,30 @@ class ScientificTranslator(BaseTranslator):
             if require_complete_translation
             else ""
         )
+        if require_complete_translation and len(texts) == 1:
+            sequence = self._formula_token_sequence(texts[0])
+            if len(sequence) >= 2:
+                completeness_requirement += (
+                    "Check the placeholder sequence in your answer against this exact list: "
+                    + json.dumps(sequence, separators=(",", ":"))
+                    + ". Reformulate the sentence to keep the original order and each "
+                    "mathematical role. A condition or instrument named at the end can "
+                    "follow the main clause as a separate sentence. Never swap the "
+                    "identities of two placeholders to force that order. "
+                )
+        if any(
+            measurement_bindings(
+                text, {v["placeholder"]: v["unicode_formula"] for v in context}
+            )
+            for text, context in zip(texts, formula_contexts, strict=True)
+        ):
+            completeness_requirement += (
+                "A formula token can be a unit or exponent. Keep each measured "
+                "number, visible unit and immediately following token together. "
+                "When translating before/after clauses, keep these groups in "
+                "source order and preserve their temporal relation. Never swap "
+                "the numbers or attach a token to another unit. "
+            )
         if any(re.search(r"\biterate\s+\{v\d+\}\s+satisfying\b", s) for s in texts):
             completeness_requirement += (
                 "In an optimization step, 'iterate' before a variable is a noun "
@@ -1723,7 +1835,7 @@ class ScientificTranslator(BaseTranslator):
             "reordered relative to one another. "
             "Preserve Markdown, scientific meaning, units, symbols, personal names, "
             "and citation markers. Preserve every [[PDF2ZH_FLOW_N]] layout token "
-            f"exactly once and in source order. {self._scientific_fidelity_hint()}"
+            f"exactly once and in source order. {self._scientific_fidelity_hint(texts)}"
             f"{completeness_requirement}\n\n"
             f"There are exactly {len(texts)} items. Return exactly {len(texts)} "
             "translated strings in ascending index order; never merge, drop, or "
@@ -1808,7 +1920,7 @@ class ScientificTranslator(BaseTranslator):
             "not cross the physical boundary. Each read_only_formulas array is only a "
             "semantic aid; never copy or output its unicode_formula values. Preserve "
             "personal names, units, citations, and scientific meaning. "
-            f"{self._scientific_fidelity_hint()}\n\n"
+            f"{self._scientific_fidelity_hint(texts)}\n\n"
             f"Continuation JSON: {serialized}\n\n"
             f"Return exactly {len(texts)} strings in fragment_index order as "
             '{"translations":["...","..."]}.'
@@ -1995,7 +2107,7 @@ class ScientificTranslator(BaseTranslator):
             "the sentence. Never translate, expand, explain, copy, or output any "
             "`unicode_formula` value. "
             "Preserve all personal names exactly as written. Preserve Markdown and "
-            f"scientific meaning. {self._scientific_fidelity_hint()}"
+            f"scientific meaning. {self._scientific_fidelity_hint(texts)}"
             f"{completeness_requirement}\n\n"
             f"There are exactly {len(texts)} items. Return exactly {len(texts)} "
             "translated strings in ascending index order; never merge, drop, or "
@@ -2007,6 +2119,44 @@ class ScientificTranslator(BaseTranslator):
     @staticmethod
     def _reference_semantic_context(texts: list[str]) -> str:
         contexts = []
+        if any(
+            re.search(
+                r"\bgenus\s+[A-Za-z]+\s+[A-Za-z]+.+\b[a-z]+idae,\s+[a-z]+inae\)",
+                t,
+                re.I,
+            )
+            for t in texts
+        ):
+            contexts.append(
+                "In a taxonomic title keep the genus and nomenclatural authority "
+                "in Latin script. Preserve the complete parenthesized order, "
+                "family, and subfamily names in Latin, with their standard "
+                "capitalization. Translate the rest of the title.\n\n"
+            )
+        boundary = CodexTranslator.REFERENCE_BOUNDARY_TOKEN
+        if any(boundary in text for text in texts):
+            contexts.append(
+                f"Keep the page boundary token {boundary} exactly once where supplied. "
+                "Translate the entire title as one unit and put meaningful translated "
+                "text on both sides of the token. Each {vN} formula must remain on "
+                "its original side of the boundary, in its original order. Rephrase "
+                "the translated title if necessary to respect this placement.\n\n"
+            )
+        if any(
+            re.search(r"\b(?:ZZ|XX|YY)-free\s+iSWAP\b", text, re.I) for text in texts
+        ):
+            contexts.append(
+                "Use the standard capitalization CZ and iSWAP. In a gate title, ZZ-free "
+                "iSWAP means an iSWAP operation without ZZ interaction (无 ZZ 耦合的 iSWAP 门). "
+                "Keep the actual interaction axes as supplied.\n\n"
+            )
+        if any(
+            re.search(r"\b(?:transmons?|fluxoniums?)\b", text, re.I) for text in texts
+        ):
+            contexts.append(
+                "Keep transmon and fluxonium in Latin letters, including in a Chinese "
+                "work title. These terms identify specific superconducting circuits.\n\n"
+            )
         if any(
             re.search(r"\bnear[- ]term\s+(?:quantum\s+)?processors?\b", text, re.I)
             for text in texts
@@ -2097,7 +2247,18 @@ class ScientificTranslator(BaseTranslator):
     def _is_passthrough_text(cls, text: str) -> bool:
         return (
             not text.strip()
+            or re.fullmatch(
+                r"[A-ZÀ-Þ][\w’'-]+\s+et\s+al\.,?\s+(?:19|20)\d{2}[a-z]?[;,]?",
+                text.strip(),
+            )
+            is not None
             or re.fullmatch(r"(?:n\.d\.|n\.a\.)", text.strip(), re.I) is not None
+            or re.fullmatch(
+                r"(?:et\.?\s*al\.\s*)?\[\d{1,4}(?:\s*[,–-]\s*\d{1,4}){0,10}\]",
+                text.strip(),
+                re.I,
+            )
+            is not None
             or re.match(r"^\{v\d+\}$", text) is not None
             or is_protected_literal_only(text)
             or is_scientific_data_cell(text)
@@ -2325,6 +2486,8 @@ class ScientificTranslator(BaseTranslator):
     def _prose_cache_key(cls, source: str) -> str:
         # Only paragraphs that the previous splitter could sever need new keys;
         # ordinary short prose, references and unrelated caches remain reusable.
+        if internal_punctuation_spans(source):
+            return "pdf2zh:internal-punctuation:v1\n" + source
         if catalog_abbreviation_spans(source):
             return "pdf2zh:catalog-abbreviation-sentences:v1\n" + source
         if chemical_abbreviation_spans(source):
@@ -2489,7 +2652,7 @@ class ScientificTranslator(BaseTranslator):
         target: str,
         formula_context: list[dict[str, str]],
     ) -> bool:
-        if not cls._validate_formula_translation(source, target):
+        if not cls._validate_formula_translation(source, target, formula_context):
             return False
         # A protected atom may contain a prose closing parenthesis ("T1)" or
         # ">50%)"). Validate its actual delimiter scope too: checking only
@@ -2499,6 +2662,16 @@ class ScientificTranslator(BaseTranslator):
             item["placeholder"]: item["unicode_formula"] for item in formula_context
         }
         if not cls._validate_chemical_formula_shells(source, target, values):
+            return False
+        bindings = measurement_bindings(source, values)
+        if bindings and not bindings <= measurement_bindings(target, values):
+            return False
+        echo = re.fullmatch(r"\s*echo\s*\((\{v\d+\})\s*", source, re.I)
+        if (
+            echo
+            and re.fullmatch(r"[nμµum]?s\)", values.get(echo[1], ""))
+            and "回显" in target
+        ):
             return False
 
         def unmatched_parentheses(text):
@@ -2529,10 +2702,16 @@ class ScientificTranslator(BaseTranslator):
         # "interleaved RB ... standard RB") is not an expansion of variable
         # B. Only discount complete acronyms also present in this source.
         acronym = re.compile(r"(?<![A-Za-z0-9])[A-Z]{2,12}(?![A-Za-z0-9])")
-        known = set(acronym.findall(visible_source))
-        standalone_source = acronym.sub(" ", visible_source)
+        # A removed token can join a preceding acronym and a following
+        # unit into a fictitious word, e.g. FWHM{v2}ns. Keep that boundary
+        # for the single-letter test only. Other checks still compare the
+        # exact non-placeholder text on both sides.
+        source_words = cls.FORMULA_TOKEN_RE.sub(" ", source)
+        target_words = cls.FORMULA_TOKEN_RE.sub(" ", target)
+        known = set(acronym.findall(source_words))
+        standalone_source = acronym.sub(" ", source_words)
         standalone_target = acronym.sub(
-            lambda m: " " if m[0] in known else m[0], visible_target
+            lambda m: " " if m[0] in known else m[0], target_words
         )
         for item in formula_context:
             value = item["unicode_formula"]
@@ -2626,12 +2805,15 @@ class ScientificTranslator(BaseTranslator):
         parts: list[str] = []
         prose_indices: list[int] = []
         prose_spans: list[str] = []
+        symbols = {v["placeholder"]: v["unicode_formula"] for v in context}
         cursor = 0
         for match in self.FORMULA_TOKEN_RE.finditer(source):
             gap = source[cursor : match.start()]
             parts.append(gap)
-            if re.search(r"[A-Za-z]{2,}", gap) and not is_measurement_unit_fragment(
-                gap
+            if (
+                re.search(r"[A-Za-z]{2,}", gap)
+                and not is_measurement_unit_fragment(gap)
+                and not is_measurement_gap(gap, symbols.get(match[0], ""))
             ):
                 prose_indices.append(len(parts) - 1)
                 prose_spans.append(gap)
@@ -2672,6 +2854,46 @@ class ScientificTranslator(BaseTranslator):
                     prose_spans, repaired, strict=True
                 )
             ]
+            # In Chinese "can be obtained from the output of f()" places
+            # the verb after the function name. Validate this single clause
+            # across its fixed token. A later sentence cannot supply the
+            # missing verb, and the whole paragraph must still pass below.
+            for i in failed:
+                if (
+                    accepted_spans[i] is not None
+                    or i + 1 >= len(prose_indices)
+                    or accepted_spans[i + 1] is None
+                    or prose_indices[i + 1] != prose_indices[i] + 2
+                    or not isinstance(repaired[i], str)
+                    or not re.search(
+                        r"\bcan be (?:obtained|extracted|derived) from the "
+                        r"(?:output|result|value) of (?:an?|the)\s*$",
+                        prose_spans[i],
+                        re.I,
+                    )
+                    or not re.match(
+                        r"\s*(?:function|method|model|procedure)\b",
+                        prose_spans[i + 1],
+                        re.I,
+                    )
+                    or not re.search(r"(?:从|由)(?:某个|一个|该|此)?\s*$", repaired[i])
+                    or not re.match(
+                        r"\s*(?:函数|方法|模型|过程)(?:的)?(?:结果|输出|返回值|值)"
+                        r"(?:中|里)?(?:可|可以)?(?:得到|获得|提取|导出|求得)",
+                        accepted_spans[i + 1],
+                    )
+                ):
+                    continue
+                token = parts[prose_indices[i] + 1]
+                head = self._normalize_translation_output(repaired[i].strip())
+                if (
+                    self._accepted_translation(
+                        prose_spans[i] + token + prose_spans[i + 1],
+                        head + token + accepted_spans[i + 1],
+                    )
+                    is not None
+                ):
+                    accepted_spans[i] = head
         for part_index, accepted_span in zip(
             prose_indices,
             accepted_spans,
@@ -3241,6 +3463,11 @@ class ScientificTranslator(BaseTranslator):
             normalized_targets = self._normalize_continuation_whitespace(
                 [self._normalize_translation_output(target) for target in targets]
             )
+            if str(getattr(self, "lang_out", "zh")).lower().startswith("zh") and any(
+                has_unexpected_script_in_chinese(src, dst)
+                for src, dst in zip(texts, normalized_targets, strict=True)
+            ):
+                return None
             if self._checks_english_residue():
                 repaired_targets: list[str] = []
                 for source, target in zip(texts, normalized_targets, strict=True):
@@ -3292,6 +3519,10 @@ class ScientificTranslator(BaseTranslator):
                         identity_target,
                     )
                     or has_suspicious_english_residue(
+                        joined_source,
+                        joined_target,
+                    )
+                    or has_suspicious_physics_translation(
                         joined_source,
                         joined_target,
                     )
@@ -3486,9 +3717,9 @@ class ScientificTranslator(BaseTranslator):
 
     @classmethod
     def _formula_order_preserves_labelled_relations(
-        cls, source: str, target: str
+        cls, source: str, target: str, formula_context=()
     ) -> bool:
-        """Allow a local Chinese norm qualifier to precede its Lipschitz bound.
+        """Accept only locally proven changes of order in a scientific statement.
 
         Both labels must still name the exact original formulas, which must be
         unique adjacent tokens. Every other formula stays in source order.
@@ -3496,6 +3727,38 @@ class ScientificTranslator(BaseTranslator):
         """
         expected = cls._formula_token_sequence(source)
         actual = list(cls._formula_token_sequence(target))
+        if (
+            (formula_context or "for a fixed drive amplitude (" in source)
+            and len(expected) == len(actual)
+            and tuple(actual) != expected
+        ):
+            values = {
+                v["placeholder"]: v["unicode_formula"] for v in (formula_context or ())
+            }
+            for original, translated in reordered_measurement_groups(
+                source, target, values
+            ):
+                if any(
+                    expected.count(t) != 1 or actual.count(t) != 1 for t in original
+                ):
+                    continue
+                pos = expected.index(original[0])
+                end = pos + len(original)
+                if (
+                    expected[pos:end] == original
+                    and tuple(actual[pos:end]) == translated
+                ):
+                    actual[pos:end] = original
+        if formula_context and len(expected) == len(actual) and " after " in source:
+            values = {v["placeholder"]: v["unicode_formula"] for v in formula_context}
+            for index, (later, earlier) in enumerate(zip(expected, expected[1:])):
+                if actual[index : index + 2] == [
+                    earlier,
+                    later,
+                ] and chronological_measurement_pair(
+                    source, target, values, later, earlier
+                ):
+                    actual[index : index + 2] = [later, earlier]
         token = r"\{v\d+\}"
         for match in re.finditer(
             rf"(?P<bound>{token})\s*[-–]?\s*Lipschitz\s+"
@@ -3534,10 +3797,14 @@ class ScientificTranslator(BaseTranslator):
         return tuple(actual) == expected
 
     @classmethod
-    def _validate_formula_translation(cls, source: str, target: str) -> bool:
+    def _validate_formula_translation(
+        cls, source: str, target: str, formula_context=()
+    ) -> bool:
         if not isinstance(target, str) or not target.strip():
             return False
-        if not cls._formula_order_preserves_labelled_relations(source, target):
+        if not cls._formula_order_preserves_labelled_relations(
+            source, target, formula_context
+        ):
             return False
         if not cls._validate_compact_formula_adjacency(source, target):
             return False
@@ -3919,8 +4186,99 @@ class ScientificTranslator(BaseTranslator):
         return text
 
     @classmethod
+    def _is_untitled_journal_listing(cls, entry, formula_context):
+        """Prove an initials/venue/volume/page/year record has no work title.
+
+        Use only after explicit and structured title detection. Uncertain
+        entries still go through discovery, including names outside this
+        narrow initials-first grammar. Never change the rendered entry.
+        """
+        if len(entry) > 1600:
+            return False
+        if re.fullmatch(
+            r"\s*\d{1,4}\.\s+(?:Wikipedia|Google)\.\s+Google (?:Street View|Earth Engine|Maps) "
+            r"(?:19|20)\d{2}\s+\[?(?:\[\[PDF2ZH_FLOW_\d+\]\]|https?://\S+)\]?\.?\s*",
+            entry,
+        ):
+            # The complete entry is an official service name and its URL.
+            return True
+
+        def expand(match):
+            value = (formula_context or {}).get(match[0], "").strip()
+            if re.fullmatch(r"et\s*al\.?", value, re.I):
+                return "et al"
+            if re.fullmatch(r"[\d\s().,–−-]+", value):
+                return re.sub(r"^\)(?=\d)", ") ", value)
+            return match[0]
+
+        body = cls.FORMULA_TOKEN_RE.sub(expand, entry)
+        body = re.sub(r"^\s*\[S?\d{1,4}\]\s*", "", body).strip()
+        # A page can end in the middle of an author list. A stranded
+        # initial or an already translated continuation cannot be the title.
+        # Only skip discovery if every preceding field is an initialled name.
+        if re.match(r"^\s*\[S?\d{1,4}\]", entry):
+            if re.fullmatch(r"\[\[PDF2ZH_FLOW_\d+\]\]\.?", body):
+                return True
+            if is_incomplete_author_list(entry):
+                return True
+        fields = re.search(
+            r"\s+\d{1,4}\s*,\s*[A-Za-z]?\d{1,8}(?:[-–]\d{1,8}|\(R\))?"
+            r"\s*\((?:19|20)\d{2}[a-z]?\)\.?\s*$",
+            body,
+        )
+        if not fields:
+            return False
+        continuation = re.fullmatch(
+            r"(?:and\s+)?(?:[A-ZÀ-Þ]\.\s*-?\s*){1,4}"
+            r"[A-ZÀ-Þ][A-Za-zÀ-ÖØ-öø-ÿ'’\-]{1,48},\s*"
+            r"\[\[PDF2ZH_FLOW_\d+\]\],\s*(?P<journal>[^{};]{2,100})",
+            body[: fields.start()],
+        )
+        if continuation and cls._reference_venue_name_is_plausible(
+            continuation["journal"]
+        ):
+            return True
+        authors, sep, venue = body[: fields.start()].rpartition(",")
+        if not sep or not authors:
+            return False
+        venue = re.sub(r"\s+\(London\)$", "", venue.strip())
+        same_journal = venue.casefold() in {"ibid.", "ibid"}
+        if not same_journal and not cls._reference_venue_name_is_plausible(venue):
+            return False
+        # A title containing author-like capitalized words cannot be counted
+        # as a surname or silently appended to the journal abbreviation.
+        if (
+            not same_journal
+            and "." not in venue
+            and venue
+            not in {
+                "Nature",
+                "Science",
+                "Cell",
+                "PRX Quantum",
+            }
+        ):
+            return False
+        authors = re.sub(r"\s+et\s+al\.?$", "", authors.strip())
+        return all(
+            re.fullmatch(
+                r"(?:[A-ZÀ-Þ]\.\s*-?\s*){1,4}(?:(?:van|von|de|del|der)\s+){0,3}"
+                r"[A-ZÀ-Þ][A-Za-zÀ-ÖØ-öø-ÿ'’\-]{1,48}",
+                author,
+            )
+            for author in re.split(r",\s*(?:and\s+)?|\s+and\s+", authors)
+        )
+
+    @classmethod
     def _is_compound_journal_listing(cls, entry, formula_context):
         """Several author/year/venue records can share a single list number."""
+        if ";" in entry and len(entry) <= 4000:
+            citations = entry.split(";")
+            if len(citations) <= 12 and all(
+                cls._is_untitled_journal_listing(citation, formula_context)
+                for citation in citations
+            ):
+                return True
         body = re.sub(r"^\s*\[\d+\]\s*", "", entry).strip()
         # An overprinted accent inside a surname is not a third venue.
         # Fold only that mark on this temporary classification copy.
@@ -4030,6 +4388,41 @@ class ScientificTranslator(BaseTranslator):
 
         if cls._is_compound_journal_listing(entry, formula_context):
             return ()
+        # Initials-first bylines can place a comma before "et al." and
+        # typeset the phrase as a single italic formula. Normalize only
+        # this classification copy and return literal spans of the entry.
+        if re.match(r"^\s*\[S?\d{1,4}\]\s+[A-ZÀ-Þ]\.", entry):
+
+            def classify_suffix(match):
+                label = match["label"]
+                evidence = re.sub(
+                    r"\{v\d+\}",
+                    lambda tag: (formula_context or {}).get(tag[0], tag[0]),
+                    label,
+                )
+                return (
+                    " et al., "
+                    if re.fullmatch(r"et\s*al\.?", evidence.strip(), re.I)
+                    else match[0]
+                )
+
+            classified = re.sub(
+                r",\s+(?P<label>et\s+al|\{v\d+\}(?:\s*\{v\d+\})?)\.,\s+(?=[A-ZÀ-Þ])",
+                classify_suffix,
+                entry,
+            )
+            if classified != entry:
+                titles = cls._structured_reference_title_spans(
+                    classified, formula_context=formula_context
+                )
+                return tuple(t for t in titles if entry.count(t) == 1)
+            if re.search(r",\s+\{v\d+\}\s*\{v\d+\}\.,\s+[A-ZÀ-Þ]", entry):
+                # Unknown split byline metadata cannot be certified as a
+                # prefix of the title by the later comma/venue heuristic.
+                return ()
+        journal_title = journal_work_title(entry, formula_context)
+        if journal_title:
+            return (journal_title,)
         catalogue = cls._catalogue_title_spans(entry, formula_context)
         if catalogue:
             return catalogue
@@ -4325,11 +4718,25 @@ class ScientificTranslator(BaseTranslator):
         if not isinstance(translated_title, str):
             return None
         normalized = self._normalize_translation_output(translated_title.strip())
+        # A trademark's trailing apostrophe can touch the next ordinary
+        # noun after PDF extraction. Keep the exact brand and translate
+        # the adjacent common noun when a Chinese title has retained both.
+        for brand, noun in re.findall(
+            r"\b([A-Z][a-zÀ-ÿ]{2,30}’)(System|Platform)\b", source_title
+        ):
+            term = brand + noun
+            if source_title.count(term) == normalized.count(term) == 1 and re.search(
+                self.CJK_CHAR_RE, normalized
+            ):
+                normalized = normalized.replace(
+                    term, brand + {"System": "系统", "Platform": "平台"}[noun]
+                )
         if not self._validate_formula_translation(source_title, normalized):
             return None
         if self._checks_english_residue() and self._reference_title_has_unsafe_residue(
             source_title,
             normalized,
+            binomial_names=self.binomial_names,
         ):
             return None
         return normalized
@@ -4359,6 +4766,8 @@ class ScientificTranslator(BaseTranslator):
                 )
             if exact_titles:
                 exact_items.extend((index, title) for title in exact_titles)
+            elif self._is_untitled_journal_listing(entry, formula_contexts[index]):
+                results[index] = []
             else:
                 discovery_items.append((index, entry))
 
@@ -4575,10 +4984,26 @@ class ScientificTranslator(BaseTranslator):
         self,
         source: str,
         target: object,
+        *,
+        formula_context=(),
     ) -> str | None:
         if not isinstance(target, str):
             return None
         normalized = self._normalize_translation_output(target.strip())
+        to_chinese = str(getattr(self, "lang_out", "zh")).lower().startswith("zh")
+        if to_chinese and has_unexpected_script_in_chinese(source, normalized):
+            return None
+        if str(getattr(self, "lang_in", "")).lower() == "ru" and to_chinese:
+            for axis in re.findall(
+                r"(?<![A-Za-z])([XYZ])-ошиб(?:к[а-я]*|ок)\b", source
+            ):
+                if not re.search(rf"(?<![A-Za-z]){axis}(?![A-Za-z])", normalized):
+                    return None
+            # A mixture such as a transliterated town followed by the last
+            # few Russian letters does not preserve either spelling.
+            for suffix in re.findall(r"[\u3400-\u9fff]([а-яё]{3,})", normalized):
+                if not re.search(rf"(?<![А-Яа-яЁё]){suffix}(?![А-Яа-яЁё])", source):
+                    return None
         if has_json_output_suffix(source, normalized) or has_truncated_cited_paragraph(
             source, normalized
         ):
@@ -4609,7 +5034,7 @@ class ScientificTranslator(BaseTranslator):
             if normalized_cross_references is None:
                 return None
             normalized = normalized_cross_references
-        if not self._validate_formula_translation(source, normalized):
+        if not self._validate_formula_translation(source, normalized, formula_context):
             return None
         if (
             is_scientific_data_cell(source)
@@ -4651,7 +5076,15 @@ class ScientificTranslator(BaseTranslator):
         target: object,
         formula_context: list[dict[str, str]],
     ) -> str | None:
-        accepted = self._accepted_translation(source, target)
+        if isinstance(target, str) and formula_context:
+            target = normalize_measurement_closers(
+                source,
+                target,
+                {v["placeholder"]: v["unicode_formula"] for v in formula_context},
+            )
+        accepted = self._accepted_translation(
+            source, target, formula_context=formula_context
+        )
         if accepted is None or not self._validate_contextual_translation(
             source,
             accepted,
@@ -5045,6 +5478,7 @@ class ScientificTranslator(BaseTranslator):
             self._reference_title_has_unsafe_residue(
                 logical_source,
                 logical_target,
+                binomial_names=self.binomial_names,
             )
             or has_unchanged_reference_title_fragment(
                 source_left,
@@ -5386,6 +5820,39 @@ class ScientificTranslator(BaseTranslator):
         compact = re.sub(r"\s+", " ", candidate).strip(" \t\r\n\"'()[]{}.,;:")
         if not compact or len(compact) > 100:
             return False
+        # These are word breaks within a publication field. Use the
+        # restored spelling for classification only and retain the source
+        # text and every title offset for subsequent boundary validation.
+        if "-" in compact:
+            venue_words = {
+                "Markets",
+                "Nature",
+                "Communications",
+                "Scientific",
+                "Reports",
+                "Technology",
+                "Theoretical",
+                "Physical",
+                "Physics",
+                "Science",
+                "Applied",
+                "Journal",
+                "International",
+                "Transactions",
+                "Quantum",
+                "Engineering",
+                "Letters",
+                "Superconductor",
+                "Proceedings",
+                "Experimental",
+                "American",
+                "Review",
+            }
+            compact = re.sub(
+                r"\b([A-Z][a-z]{1,16})-\s*([a-z]{1,16})\b",
+                lambda m: m[1] + m[2] if m[1] + m[2] in venue_words else m[0],
+                compact,
+            )
         # These complete container names are ordinary capitalized nouns, with
         # neither an abbreviation dot nor a generic journal-word signal.
         if compact in {
@@ -5401,6 +5868,10 @@ class ScientificTranslator(BaseTranslator):
             # This established journal subtitle includes punctuation that the
             # general venue grammar must reject in leftover work-title prose.
             "Sci. China: Phys., Mech. Astron",
+            "Sci. China Phys., Mech. Astron",
+            "Scientific Reports",
+            "Electronic Markets",
+            "The Philosophical Magazine: A Journal of Theoretical Experimental and Applied Physics",
         }:
             return True
         qualified = re.fullmatch(
@@ -5559,6 +6030,10 @@ class ScientificTranslator(BaseTranslator):
                 clause_words
                 and len(clause_words[-1]) > 4
                 and clause_words[-1].casefold() not in venue_signals
+                and not (
+                    re.fullmatch(r"[A-Z][a-z]{1,8}-[a-z]{2,8}", clause_words[-1])
+                    and clause_words[-1].replace("-", "").casefold() in venue_signals
+                )
             ):
                 return False
         return True
@@ -5579,9 +6054,22 @@ class ScientificTranslator(BaseTranslator):
         the rest of the target is visibly Chinese.
         """
 
+        if cls._formula_token_sequence(source_title) != cls._formula_token_sequence(
+            translated_title
+        ):
+            return False
+        boundary = cls.REFERENCE_BOUNDARY_TOKEN
+        if boundary in source_title or boundary in translated_title:
+            if (
+                source_title.count(boundary) != 1
+                or translated_title.count(boundary) != 1
+            ):
+                return False
+            source_title = source_title.replace(boundary, " ")
+            translated_title = translated_title.replace(boundary, " ")
         target_words = re.findall(
             r"[A-Za-z]+(?:['’-][A-Za-z]+)*",
-            translated_title,
+            cls.FORMULA_TOKEN_RE.sub(" ", translated_title),
         )
         if (
             len(target_words) != 1
@@ -5613,16 +6101,241 @@ class ScientificTranslator(BaseTranslator):
             is not None
         )
 
+    binomial_names: frozenset[str] = frozenset()
+
     @classmethod
     def _reference_title_has_unsafe_residue(
         cls,
         source_title: str,
         translated_title: str,
+        *,
+        binomial_names: frozenset[str] = frozenset(),
     ) -> bool:
+        if has_unexpected_script_in_chinese(source_title, translated_title):
+            return True
+        # A Lie algebra identifier includes its argument, which can
+        # contain the system size. Keep the case and exact argument.
+        algebra = re.compile(
+            r"(?<![A-Za-z])(?:su|so|sp|sl)\(\d{0,3}[nNkK]\)(?![A-Za-z])"
+        )
+        names = algebra.findall(source_title)
+        if names and re.search(
+            r"\b(?:decomposition|algebra|systems?|control)\b", source_title, re.I
+        ):
+            if names != algebra.findall(translated_title):
+                return True
+            source_title = algebra.sub(" ", source_title)
+            translated_title = algebra.sub(" ", translated_title)
+        session = re.match(r"^(\d{1,3}\.\d{1,3})\s+[Aa]n?\s+", source_title)
+        if session and not re.match(
+            re.escape(session[1]) + r"(?![\d.])", translated_title
+        ):
+            return True
+        # Older bibliographic records may spell oxide subscripts using
+        # a literal /sub x/ markup. Require every electrode and layer to
+        # be identical, including the sequence of the junction stacks.
+        if "/sub" in source_title or "/ sub" in source_title:
+            stack = re.compile(
+                r"(?<![A-Za-z])([A-Z][a-z]?)/([A-Z][a-z]?O)/\s*sub\s+(x)//\1(?![A-Za-z])"
+            )
+            layers = stack.findall(source_title)
+            if layers and re.search(r"\bJosephson junctions?\b", source_title, re.I):
+                if layers != stack.findall(translated_title) or not re.search(
+                    r"(?:约瑟夫森|Josephson)\s*结", translated_title
+                ):
+                    return True
+                source_title = stack.sub(" ", source_title)
+                translated_title = stack.sub(" ", translated_title)
         masked = mask_reference_formulas(source_title, translated_title)
         if masked is None:
             return True
         source_title, translated_title = masked
+        # In a taxonomic citation the two words following "genus" may
+        # denote a genus and its naming authority. Require the associated
+        # order, family and subfamily to be present in the original order.
+        taxa = re.search(
+            r"\bgenus\s+([a-z]{4,32})\s+([a-z]{4,32})\s+in\s+[^()]{2,58}"
+            r"\(([a-z]{4,32}),\s*([a-z]+idae),\s*([a-z]+inae)\)$",
+            source_title,
+            re.I,
+        )
+        if taxa:
+            genus, author, order, family, subfamily = taxa.groups()
+            latin = rf"(?<![A-Za-z]){genus}\s+{author}(?![A-Za-z])"
+            sequence = (
+                rf"[（(]\s*{order}\s*[,，、]\s*{family}\s*[,，、]\s*{subfamily}\s*[）)]"
+            )
+            if (
+                len(re.findall(latin, translated_title, re.I)) != 1
+                or len(re.findall(sequence, translated_title, re.I)) != 1
+                or "属" not in translated_title
+                or len(re.findall(cls.CJK_CHAR_RE, translated_title)) < 5
+            ):
+                return True
+            for pattern in (latin, sequence):
+                source_title = re.sub(pattern, " ", source_title, flags=re.I)
+                translated_title = re.sub(pattern, " ", translated_title, flags=re.I)
+        # A named software package can be the complete subtitle. Require
+        # its original parenthesized acronym as well as an actual translation
+        # of the preceding title. Do not mask ordinary title-case clauses.
+        software_subtitle = re.search(
+            r":\s+((?:[A-Z][a-z]{2,25}\s+){1,4}(?:Python|Library|Toolbox|Toolkit|Simulator)"
+            r"\s+\([A-Za-z0-9]{3,15}\))$",
+            source_title,
+        )
+        if (
+            software_subtitle
+            and re.search(cls.CJK_CHAR_RE, translated_title)
+            and re.search(
+                r"[:：]\s*" + re.escape(software_subtitle[1]) + r"$", translated_title
+            )
+        ):
+            source_title = source_title[: software_subtitle.start()]
+            translated_title = translated_title[: -len(software_subtitle[1])].rstrip(
+                " :："
+            )
+        for pair in re.finditer(
+            r"\b([A-ZÀ-Þ][a-zà-ÿ]{3,}),\s+([A-ZÀ-Þ][a-zà-ÿ]{3,})\s+"
+            r"and\s+(?:matrix|operator|tensor)\s+representations?\b",
+            source_title,
+        ):
+            if re.search(r"表示|表象|表徵|表征", translated_title) and all(
+                source_title.count(n) == translated_title.count(n) == 1
+                for n in pair.groups()
+            ):
+                for name in pair.groups():
+                    source_title = source_title.replace(name, " ", 1)
+                    translated_title = translated_title.replace(name, " ", 1)
+        # A surname particle is part of the same eponym. Require the
+        # exact name and the corresponding translated scientific noun.
+        interview = re.search(
+            r"\b[Ii]nter(?:-\s*)?view with ([A-ZÀ-Þ][a-zà-ÿ'’-]{1,38}(?: [A-Z]\.)?"
+            r" [A-ZÀ-Þ][a-zà-ÿ'’-]{1,38})(?=\s+(?:from|of|at)\b|$)",
+            source_title,
+        )
+        if (
+            interview
+            and translated_title.count(interview[1]) == 1
+            and re.search("访谈|专访|采访|訪談|專訪|採訪", translated_title)
+        ):
+            source_title = source_title.replace(interview[1], " ", 1)
+            translated_title = translated_title.replace(interview[1], " ", 1)
+            affiliation = re.search(r"\bfrom ([A-Z]{2,8}) [Rr]esearch\b", source_title)
+            if affiliation and affiliation[1] + " Research" in translated_title:
+                source_title = source_title.replace(affiliation[0], " ", 1)
+                translated_title = translated_title.replace(
+                    affiliation[1] + " Research", " ", 1
+                )
+        compound_terms = {
+            "architecture": r"架构|架構|体系结构|體系結構",
+            "entropy": r"熵",
+            "algebra": r"代数|代數",
+            "equation": r"方程",
+            "theorem": r"定理",
+            "forces": r"力",
+        }
+        for name, noun in re.findall(
+            r"(?<![\w'-])((?:von|van(?: der)?|de(?: la)?)\s+[A-ZÀ-Þ][a-zà-ÿ]{2,33})\s+"
+            r"((?i:architecture|entropy|algebra|equation|theorem|forces))\b",
+            source_title,
+        ):
+            if source_title.count(name) == translated_title.count(
+                name
+            ) == 1 and re.search(
+                r"(?<![A-Za-z])"
+                + re.escape(name)
+                + r"\s*(?:"
+                + compound_terms[noun.lower()]
+                + ")",
+                translated_title,
+            ):
+                source_title = source_title.replace(name, " ", 1)
+                translated_title = translated_title.replace(name, " ", 1)
+        # Retain a foreign brand ending in an apostrophe as the object
+        # of "analysis of" only if the corresponding verb was translated.
+        branded = re.search(
+            r"\b[Aa]nalysis of ([A-Z][a-zÀ-ÿ]{2,26}[’'])$", source_title
+        )
+        if branded and re.search(r"[à-ÿ]", branded[1]):
+            name = branded[1]
+            if translated_title.count(name) == 1 and re.search(
+                r"对\s*" + re.escape(name) + r"\s*的分析", translated_title
+            ):
+                source_title = source_title.replace(name, " ", 1)
+                translated_title = translated_title.replace(name, " ", 1)
+        for brand in re.findall(
+            r"\b([A-Z][a-zÀ-ÿ]{2,30}’)(?=System\b|Platform\b)", source_title
+        ):
+            if source_title.count(brand) == translated_title.count(
+                brand
+            ) == 1 and re.search(re.escape(brand) + r"(?:系统|平台)", translated_title):
+                source_title = source_title.replace(brand, " ")
+                translated_title = translated_title.replace(brand, " ")
+        for pair in re.findall(
+            r"\b([xyz]{2})\s+(?=interaction|coupling|model)", source_title
+        ):
+            retained = r"(?<![A-Za-z])" + pair + r"(?=\s*(?:相互作用|耦合|模型))"
+            if (
+                source_title.count(pair) == 1
+                and len(re.findall(retained, translated_title)) == 1
+            ):
+                source_title = source_title.replace(pair, " ", 1)
+                translated_title = re.sub(retained, " ", translated_title)
+        for product in (
+            "Google Street View",
+            "Google Earth Engine",
+            "Google Earth",
+            "Google Maps",
+            "Open Street Map",
+        ):
+            if (
+                product in source_title
+                and source_title.count(product) == translated_title.count(product)
+                and re.search(cls.CJK_CHAR_RE, translated_title)
+            ):
+                source_title = source_title.replace(product, " ")
+                translated_title = translated_title.replace(product, " ")
+        # Match a complete eponym, including any middle surnames. The
+        # existing lattice and transition checks run separately below.
+        scientific_terms = {
+            "mechanism": "机制|機制",
+            "compound": "化合物",
+        }
+        for name, term in re.findall(
+            r"(?<![\w–-])([A-ZÀ-Þ][a-zà-ÿ]{2,24}(?:–[A-ZÀ-Þ][a-zà-ÿ]{2,24}){1,4})\s+"
+            r"(mechanism|compound)s?\b",
+            source_title,
+        ):
+            if source_title.count(name) == translated_title.count(
+                name
+            ) == 1 and re.search(
+                re.escape(name) + r"\s*(?:" + scientific_terms[term] + ")",
+                translated_title,
+            ):
+                source_title = source_title.replace(name, "", 1)
+                translated_title = translated_title.replace(name, "", 1)
+        # An accented product name ending in an apostrophe and a single
+        # letter can otherwise look like several untranslated word pieces.
+        # Only discount a complete, unchanged spelling in translated prose.
+        if re.search(cls.CJK_CHAR_RE, translated_title):
+            brands = re.findall(
+                r"(?<!\w)[A-ZÀ-Þ][a-z]{0,12}[à-öø-ÿ][a-z]{0,12}['’](?![std]\b)[a-z]\b",
+                source_title,
+            )
+            for brand in set(brands):
+                exact = rf"(?<![A-Za-zÀ-öø-ÿ]){re.escape(brand)}(?![A-Za-zÀ-öø-ÿ])"
+                if len(re.findall(exact, translated_title)) == brands.count(brand):
+                    source_title = re.sub(exact, "", source_title)
+                    translated_title = re.sub(exact, "", translated_title)
+        for name in binomial_names:
+            pair = re.compile(rf"(?<![a-zA-Z-]){re.escape(name)}(?![a-zA-Z-])")
+            if pair.search(source_title):
+                if len(pair.findall(source_title)) != len(
+                    pair.findall(translated_title)
+                ):
+                    return True
+                source_title = pair.sub(" ", source_title)
+                translated_title = pair.sub(" ", translated_title)
         # A sentence-cased bibliography can lowercase an acronym. Treat an
         # exact occurrence like its uppercase spelling for residue checks only.
         for token in (
@@ -5700,7 +6413,7 @@ class ScientificTranslator(BaseTranslator):
         # noun in the target and the same ordered names in the source.
         eponym = re.search(
             r"\b([A-Z][a-z]{2,}(?:[ –-][A-Z][a-z]{2,}){1,3})\s+"
-            r"(paradox|inequality|theorem|transformation|[Pp]erovskites?)\b",
+            r"(paradox|inequality|theorem|transformation|[Pp]erovskites?|systems?|models?|Hamiltonians?)\b",
             source_title,
         )
         if eponym:
@@ -5710,10 +6423,35 @@ class ScientificTranslator(BaseTranslator):
                 "theorem": "定理",
                 "transformation": "变换",
                 "perovskite": "钙钛矿",
+                "system": "系统",
+                "model": "模型",
+                "hamiltonian": "哈密顿量",
             }[eponym[2].lower().rstrip("s")]
-            if re.search(re.escape(eponym[1]) + r"\s*" + noun, translated_title):
+            if (
+                noun not in {"系统", "模型", "哈密顿量"} or re.search("[–-]", eponym[1])
+            ) and re.search(re.escape(eponym[1]) + r"\s*" + noun, translated_title):
                 source_title = source_title.replace(eponym[1], "", 1)
                 translated_title = translated_title.replace(eponym[1], "", 1)
+        # A named sequence can also modify the way a system is driven.
+        # Validate its complete spelling and its relation to the drive.
+        drive = re.search(
+            r"\b([A-Z][a-z]{2,}(?:[–-][A-Z][a-z]{2,}){1,3})\s+"
+            r"(quasiperiodically|periodically)(?:\s+and\s+randomly)?\s+driven\b",
+            source_title,
+        )
+        if (
+            drive
+            and source_title.count(drive[1]) == translated_title.count(drive[1]) == 1
+        ):
+            modifier = "准周期" if drive[2].startswith("quasi") else "周期"
+            if "randomly" in drive[0]:
+                modifier += r"(?:驱动)?(?:和|与|及|、)随机"
+            if re.search(
+                r"(?<![A-Za-z])" + re.escape(drive[1]) + r"\s*" + modifier + "驱动",
+                translated_title,
+            ):
+                source_title = source_title.replace(drive[1], "", 1)
+                translated_title = translated_title.replace(drive[1], "", 1)
         # Literal spectral laws such as 1/f are mathematical notation, not an
         # untranslated English word. Require the exact same expressions before
         # checking the remaining prose, so a changed exponent still fails.
@@ -5894,7 +6632,8 @@ class ScientificTranslator(BaseTranslator):
                 source_eponym,
             )
             and re.search(
-                rf"(?<![A-Za-z]){re.escape(source_eponym)}\s+(?:transitions?|lattices?)\b",
+                rf"(?<![A-Za-z]){re.escape(source_eponym)}\s+"
+                r"(?:transitions?|lattices?|interferometry|interference)\b",
                 source_title,
                 re.IGNORECASE,
             )
@@ -5982,6 +6721,21 @@ class ScientificTranslator(BaseTranslator):
         # Normalize only numeric range typography for this read-only check;
         # the original entry and its PDF glyphs are never rewritten.
         remaining = re.sub(r"(?<=\d)\s*[−‒–—]\s*(?=\d)", "-", remaining)
+        if re.fullmatch(
+            r"Laser Pho(?:-\s*)?ton\. Rev\. \d{1,3},\s*\d{2,7}(?:-\d{2,7})? \((?:19|20)\d{2}\)\.?",
+            remaining,
+        ):
+            return True
+        # Acronym-led journal abbreviations can have an issue and article
+        # number. A section letter may also precede a range of volumes.
+        if re.fullmatch(
+            r"(?:[A-Z]{2,6}(?:\s+[A-Z][a-z]{1,10}\.){1,3}\s+"
+            r"\d{1,4}\(\d{1,3}\),\s*\d{5,8}"
+            r"|(?:[A-Z][a-z]{1,10}\.\s+){1,4}[A-Z]\s+\d{2,4}-\d{2,4},\s*"
+            r"\d{1,7}-\d{1,7})\s+\((?:19|20)\d{2}\)\.?",
+            remaining,
+        ):
+            return True
         software_catalogue = re.fullmatch(
             r"(?P<label>[A-Z][^;\n{}\[\]]{1,160});\s*"
             r"(?P<publisher>[^:;\n{}\[\]]{3,160}):\s*"
@@ -6017,6 +6771,17 @@ class ScientificTranslator(BaseTranslator):
         number = r"\d{1,7}[A-Za-z]?(?:[-–]\d{1,7})?"
         issue = r"\d{1,4}(?:[_\s-]*(?:[Ss]uppl(?:ement)?|[Pp]art|[Pp]t)\.?[_\s-]*\d*)?"
         terminal_year = rf"(?:\({year}\)|{year})\.?\s*"
+        # A section can be printed flush against the volume, e.g. A42.
+        # Keep the section with the venue, including on discovery retries.
+        section_volume = re.fullmatch(
+            rf"(?P<venue>[A-Za-z. &'’-]{{2,90}})\s+[A-Z]\d{{1,4}},\s*"
+            rf"{number}\s+\({year}\)\.?",
+            remaining,
+        )
+        if section_volume and cls._reference_venue_name_is_plausible(
+            section_volume["venue"]
+        ):
+            return True
         # Volume (issue) (year) page/article number, as printed by several
         # journals. A terminal issue range is valid only in the issue slot.
         issue_year = re.fullmatch(
@@ -6115,6 +6880,20 @@ class ScientificTranslator(BaseTranslator):
             return True
 
         pages = r"pp?\.\s+\d{1,7}(?:[-–]{1,2}\d{1,7})?"
+        # Short conference citations can put the month after the page
+        # range. Require a complete venue/pages/date tuple. A capitalized
+        # phrase followed by a year alone could still be the title.
+        month = (
+            r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+            r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|"
+            r"Nov(?:ember)?|Dec(?:ember)?)\.?"
+        )
+        if re.fullmatch(
+            rf"(?:Proc\.\s+)?(?:IEEE\s+|ACM\s+)?[A-Z][A-Z0-9]{{2,11}},\s*"
+            rf"{pages},\s*{month}\s+{terminal_year}",
+            remaining,
+        ):
+            return True
         location = r"[A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ'’\- ]{0,60}"
         # Complete university-press catalogues have a publisher, optional
         # publication place, year, and optional page range.  Do not accept an
@@ -6249,6 +7028,19 @@ class ScientificTranslator(BaseTranslator):
     ) -> bool:
         """Return whether text after a selected title begins bibliography metadata."""
 
+        if re.fullmatch(r"arXiv:\s*\d{4}\.\d{4,5}(?:v\d+)?\.?\s*", remaining, re.I):
+            return True
+        if re.fullmatch(
+            r"[A-Z]{2,9} (?:Research |Science |Engineering )?Blog \((?:19|20)\d{2}\)\.?\s*",
+            remaining,
+        ):
+            return True
+        if re.fullmatch(
+            r"Bulletin of (?:the )?(?:[A-Z][a-z]+(?:-\s*[a-z]+)? ){1,5}"
+            r"(?:Society|Association|Academy) \((?:18|19|20)\d{2}\)\.?\s*",
+            remaining,
+        ):
+            return True
         complete = cls._reference_complete_metadata_tail_is_safe(remaining)
         styled = cls.ITALIC_PAIR_RE.match(remaining)
         if (
@@ -6387,9 +7179,18 @@ class ScientificTranslator(BaseTranslator):
             re.IGNORECASE,
         ):
             return True
+        # In a thesis title, "in <subject>, Ph.D. Dissertation" is
+        # still title prose, not the start of a proceedings container.
+        if re.match(
+            r"^in\s+[^,;:]{2,125},\s*(?:ph\.?\s*d\.?|doctoral|master(?:'s)?)\s+"
+            r"(?:the(?:-\s*)?sis|dissertation)\b",
+            remaining,
+            re.I,
+        ):
+            return False
         if re.match(
             r"^(?:preprint\s+at\b|(?:ph\.?\s*d\.?|doctoral|master(?:'s)?)\s+"
-            r"the(?:-\s*)?sis\b|dissertation\b|zenodo\b|proceedings\s+of\b|Tech\.\s+Note\s+available\s+at\b|in\s+\S)",
+            r"(?:the(?:-\s*)?sis|dissertation)\b|dissertation\b|zenodo\b|proceedings\s+of\b|Tech\.\s+Note\s+available\s+at\b|in\s+\S)",
             remaining,
             re.IGNORECASE,
         ):
@@ -6468,6 +7269,9 @@ class ScientificTranslator(BaseTranslator):
     ) -> bool:
         if source_title != source_title.strip() or entry.count(source_title) != 1:
             return False
+        certified = numbered_series_title(entry)
+        if certified:
+            return source_title == certified
         catalogue = cls._catalogue_title_spans(entry, formula_context)
         if catalogue:
             return source_title in catalogue
@@ -6522,6 +7326,18 @@ class ScientificTranslator(BaseTranslator):
         suffix = entry[title_end:]
         if not prefix.strip() or not suffix.strip():
             return False
+        # A comma can be internal to a journal subtitle. A valid-looking
+        # short venue must not authorize translating the first part of a
+        # longer, independently recognized venue as part of the title.
+        if "," in source_title and re.match(r"\s*,", suffix):
+            stem = source_title.rsplit(",", 1)[1].strip()
+            tail = re.match(r"\s*,\s*([^,;\d]{1,64}?)\s+\d{1,4}\s*[,;(]", suffix)
+            if (
+                tail
+                and stem.endswith(".")
+                and cls._reference_venue_name_is_plausible(stem + ", " + tail[1])
+            ):
+                return False
         prefix_boundary = cls._resolved_author_prefix(prefix.rstrip(), formula_context)
         suffix_boundary = suffix.lstrip()
         edited_volume = any(
@@ -6584,11 +7400,35 @@ class ScientificTranslator(BaseTranslator):
             prefix_boundary.endswith(".")
             and not cls._reference_prefix_is_author_et_al(prefix_boundary)
             and not looks_like_reference_author_block(prefix_boundary)
+            and not (
+                (
+                    re.search(r",\s*et al\.$", prefix_boundary)
+                    or re.fullmatch(
+                        r"\d{1,4}\.\s+(?:Mayor|City|Council|Department) of [A-Z][A-Za-z-]{2,30}\.",
+                        prefix_boundary,
+                    )
+                )
+                and source_title == journal_work_title(entry, formula_context)
+            )
         ):
             preceding_clause = re.split(
                 r"[,.;]",
                 prefix_boundary[:-1],
             )[-1]
+            # A diacritic and the final author's initial can share a
+            # protected run. The token's "v" is not a lower-case word.
+            if source_title == journal_work_title(entry, formula_context):
+                preceding_clause = cls.FORMULA_TOKEN_RE.sub(
+                    lambda m: (
+                        " " + (formula_context or {})[m[0]][1:]
+                        if re.fullmatch(
+                            r"[´ˇ˘¨ˆ~˜\x60][A-Z]{1,3}",
+                            (formula_context or {}).get(m[0], ""),
+                        )
+                        else m[0]
+                    ),
+                    preceding_clause,
+                )
             preceding_words = re.findall(r"[A-Za-z]+", preceding_clause)
             if len(preceding_words) >= 2 and any(
                 word[:1].islower() for word in preceding_words
@@ -6603,6 +7443,7 @@ class ScientificTranslator(BaseTranslator):
         if (
             not edited_volume
             and remaining[:1].isalnum()
+            and source_title != journal_work_title(entry, formula_context)
             and not cls._reference_metadata_tail_is_safe(
                 remaining, formula_context=formula_context
             )
@@ -6614,6 +7455,11 @@ class ScientificTranslator(BaseTranslator):
         if re.match(
             r"^\s*(?:[\[［]\s*[Ss]?\d+\s*[\]］]|" r"[（(]?\s*[Ss]?\d+[.)．）])",
             source_title,
+        ) and not (
+            # Some proceedings use a decimal session number as part of
+            # the quoted title. Never strip a leading bibliography label.
+            re.match(r"^\d{1,3}\.\d{1,3}\s+[Aa]n?\s+", source_title)
+            and source_title in cls._quoted_reference_title_spans(entry)
         ):
             return False
         if re.search(
@@ -6622,13 +7468,27 @@ class ScientificTranslator(BaseTranslator):
             re.IGNORECASE,
         ):
             return False
-        if not re.search(
-            r"\[\[PDF2ZH_ITALIC_\d+_BEGIN\]\]$", prefix_boundary
-        ) and re.fullmatch(
-            r"\s*(?:(?:[A-Z]\.){1,4}\s*)?"
-            r"[A-Z][A-Za-zÀ-ÖØ-öø-ÿ'’\-]+"
-            r"(?:\s+et\s+al\.)?\s*",
-            source_title,
+        if (
+            not re.search(r"\[\[PDF2ZH_ITALIC_\d+_BEGIN\]\]$", prefix_boundary)
+            and re.fullmatch(
+                r"\s*(?:(?:[A-Z]\.){1,4}\s*)?"
+                r"[A-Z][A-Za-zÀ-ÖØ-öø-ÿ'’\-]+"
+                r"(?:\s+et\s+al\.)?\s*",
+                source_title,
+            )
+            and source_title != journal_work_title(entry, formula_context)
+            and not (
+                # A complete one-word process name can follow the
+                # initials of the last author in a journal bibliography.
+                re.fullmatch(r"[A-Z][a-z]{4,}(?:ization|isation)", source_title)
+                and re.search(
+                    r"[A-ZÀ-Þ][A-Za-zÀ-ÿ’'-]+,\s*(?:[A-Z]\.\s*){1,4}$", prefix_boundary
+                )
+                and re.match(
+                    r"^\.\s*(?:\{v\d+\}\.?|[A-Z][A-Za-z. ]{2,52})\s*\d{1,4},\s*\d{2,9}\s*\((?:19|20)\d\d\)",
+                    suffix_boundary,
+                )
+            )
         ):
             return False
 
@@ -6697,6 +7557,7 @@ class ScientificTranslator(BaseTranslator):
                     and self._reference_title_has_unsafe_residue(
                         replacement.source,
                         translated_title,
+                        binomial_names=self.binomial_names,
                     )
                 )
             ):

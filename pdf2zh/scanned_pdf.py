@@ -144,6 +144,361 @@ def is_hidden_ocr(char: Any) -> bool:
     return getattr(char, "_pdf2zh_source_render_mode", 0) == 3
 
 
+def scan_prose_sizes(
+    chars: list[Any], layout: np.ndarray, region_types: dict[int, str]
+) -> dict[int, float]:
+    """Estimate body size in regions with independently fitted OCR words.
+
+    A hidden OCR layer can stretch a single letter to fit its word box.
+    Using that maximum as paragraph size turns the following normal words
+    into subscripts. Use the local median only for noisy text regions.
+    Keep actual glyph bounds for masking and copying the original scan.
+    """
+    samples: dict[int, list[float]] = {}
+    height, width = layout.shape
+    for char in chars:
+        if not is_hidden_ocr(char) or not re.fullmatch(
+            r"[A-Za-zÀ-ÖØ-öø-ÿ]", char.get_text()
+        ):
+            continue
+        x, y = int(char.x0), int(char.y0)
+        if not (0 <= x < width and 0 <= y < height):
+            continue
+        region = int(layout[y, x])
+        if region_types.get(region) in {
+            "plain text",
+            "title",
+            "figure_caption",
+            "table_caption",
+            "footnote",
+        }:
+            samples.setdefault(region, []).append(round(float(char.size), 2))
+    result = {}
+    for region, sizes in samples.items():
+        if len(sizes) < 20 or len(set(sizes)) < 6:
+            continue
+        median = float(np.median(sizes))
+        if median > 0 and sum(
+            0.8 * median <= s <= 1.2 * median for s in sizes
+        ) >= 0.75 * len(sizes):
+            result[region] = median
+    return result
+
+
+def recover_scan_word_edges(
+    chars: list[Any], layout: np.ndarray, sizes: dict[int, float]
+) -> None:
+    """Reconnect the end of a word cut by the edge of a scan's text box."""
+    if not sizes:
+        return
+    height, width = layout.shape
+    word = []
+
+    def finish():
+        if 2 <= len(word) <= 35:
+            regions = {item[1] for item in word}
+            supported = regions.intersection(sizes)
+            if len(supported) == 1 and regions - supported == {1}:
+                selected = next(iter(supported))
+                outside = [i for i, t in enumerate(word) if t[1] == 1]
+                if outside in (
+                    [0],
+                    [len(word) - 1],
+                    [len(word) - 2, len(word) - 1],
+                ) and (len(outside) <= len(word) // 2):
+                    for index in outside:
+                        _, _, x, y = word[index]
+                        layout[y, x] = selected
+        word.clear()
+
+    for char in chars:
+        x, y = int(char.x0), int(char.y0)
+        if not (
+            is_hidden_ocr(char)
+            and 0 <= x < width
+            and 0 <= y < height
+            and re.fullmatch("[A-Za-z]", char.get_text())
+        ):
+            finish()
+            continue
+        if word:
+            last = word[-1][0]
+            em = min(last.size, char.size)
+            if (
+                abs(char.y0 - last.y0) > 0.15 * em
+                or not -0.08 * em <= char.x0 - last.x1 <= 0.07 * em
+            ):
+                finish()
+        word.append((char, int(layout[y, x]), x, y))
+    finish()
+
+
+def protect_scan_formulas(
+    chars: list[Any], layout: np.ndarray, background: ScanBackground
+) -> None:
+    """Retain the printed stoichiometry when a hidden OCR layer loses scripts.
+
+    OCR can turn oxygen O into 0 or mistake subscript plus/minus signs for
+    punctuation. Use a complete multi-element run as evidence. The renderer
+    will copy its image, never the OCR spelling, into the translated text.
+    """
+    from pdf2zh.translation_quality import chemical_formula_elements
+
+    height, width = layout.shape
+    group = []
+
+    def finish(next_char=None):
+        if not group:
+            return
+        text = "".join(ch.get_text() for ch in group)
+        match = re.fullmatch(
+            r"(?P<chain>(?:[A-Z][a-z]?\d*){2,20})(?:[+−~±-][xyzδ„]?|[xyz])?", text
+        )
+        if not match or not re.search(r"\d", text):
+            return
+        elements = chemical_formula_elements(match["chain"])
+        if len(set(elements)) < 2:
+            return
+        for ch in group:
+            ch._pdf2zh_scan_fragment = True
+        last = group[-1]
+        # A low, unrecognized variable may lie between the final OCR sign
+        # and the next word. Extend only as far as the last visible ink
+        # before the word gap; do not infer or insert a variable.
+        if (
+            next_char is None
+            or background.preview is None
+            or text[-1] not in "+−~±-"
+            or abs(next_char.y0 - last.y0) > last.size * 0.25
+            or not 0.65 * last.size < next_char.x0 - last.x1 < 1.5 * last.size
+        ):
+            return
+        image = background.preview
+        sx, sy = image.shape[1] / background.width, image.shape[0] / background.height
+        x0 = max(0, int(last.x1 * sx))
+        x1 = int((next_char.x0 - 0.24 * last.size) * sx)
+        y0 = max(0, int((background.height - last.y0 - 0.60 * last.size) * sy))
+        y1 = int((background.height - last.y0 + 0.23 * last.size) * sy)
+        ink = np.flatnonzero((image[y0:y1, x0:x1, :3] < 170).any(axis=(0, 2)))
+        if len(ink) and ink[-1] < x1 - x0 - 1:
+            last.x1 = max(last.x1, (x0 + int(ink[-1]) + 1) / sx)
+
+    region = None
+    for ch in chars:
+        x, y = int(ch.x0), int(ch.y0)
+        cls = int(layout[y, x]) if 0 <= x < width and 0 <= y < height else 0
+        eligible = (
+            cls > 1
+            and is_hidden_ocr(ch)
+            and re.fullmatch(r"[a-zA-Z0-9+−~±δ„-]", ch.get_text())
+        )
+        if group and (
+            not eligible
+            or cls != region
+            or abs(ch.y0 - group[-1].y0) > group[-1].size * 0.28
+            or not -0.15 * group[-1].size
+            <= ch.x0 - group[-1].x1
+            <= 0.16 * group[-1].size
+        ):
+            finish(ch if cls == region else None)
+            group.clear()
+        if eligible:
+            group.append(ch)
+            region = cls
+    finish()
+
+
+def protect_noisy_math(
+    chars: list[Any], layout: np.ndarray, sizes: dict[int, float]
+) -> None:
+    """Keep short OCR-damaged expressions as image fragments between words.
+
+    Old hidden text layers often use quotes for superscripts and tildes
+    for relation signs. Reconstruct a local run of math atoms only in a
+    noisy region. A normal word, even a short conjunction, ends the run.
+    """
+    if not sizes:
+        return
+    _protect_grouped_scan_formulas(chars, layout, sizes)
+    height, width = layout.shape
+    phrase = []
+    word = []
+    possible_scripts: dict[str, list[tuple[list[Any], float]]] = {}
+    region = None
+    short_words = {
+        "as",
+        "at",
+        "an",
+        "be",
+        "by",
+        "do",
+        "if",
+        "in",
+        "is",
+        "it",
+        "no",
+        "of",
+        "on",
+        "or",
+        "so",
+        "to",
+        "up",
+        "we",
+        "vs",
+    }
+
+    def finish_phrase():
+        if not phrase:
+            return
+        value = "".join(ch.get_text() for ch in phrase)
+        if re.fullmatch(r"[A-Z],", value):
+            # OCR often decodes a lowered letter as a comma. Keep the exact
+            # printed glyphs only when the same isolated variable recurs
+            # in noisy math on this page. Never guess a replacement letter.
+            possible_scripts.setdefault(value, []).append(
+                (phrase.copy(), sizes[region])
+            )
+        if (
+            2 <= len(value) <= 55
+            and re.search(r"[A-Za-z]", value)
+            and (
+                re.search(r'[~±=<>∝/]|["\x27]{2}', value)
+                or re.fullmatch(r"[a-zA-Z]{1,3}\([a-zA-Z0-9,]+[)]\.?", value)
+            )
+            and not re.search(r"[a-z]{4,}|(?i:https?:|www\.)", value)
+        ):
+            for ch in phrase:
+                ch._pdf2zh_scan_fragment = True
+                ch._pdf2zh_math_em = sizes[region]
+        phrase.clear()
+
+    def finish_word():
+        if not word:
+            return
+        token = "".join(ch.get_text() for ch in word)
+        plain = token.strip(".,:;?!()[]-–—").lower()
+        if (
+            plain in short_words
+            or re.search(r"[a-z]{3,}", token)
+            or not re.fullmatch(r"""[a-zA-Z0-9.,:()\[\]/'"~±=<>∝+−–—-]+""", token)
+        ):
+            finish_phrase()
+        else:
+            phrase.extend(word)
+        word.clear()
+
+    previous = None
+    for ch in chars:
+        x, y = int(ch.x0), int(ch.y0)
+        cls = int(layout[y, x]) if 0 <= x < width and 0 <= y < height else 0
+        if not is_hidden_ocr(ch) or cls not in sizes:
+            finish_word()
+            finish_phrase()
+            previous = None
+            continue
+        em = sizes[cls]
+        # Record the local prose size even for isolated digits or symbols
+        # which the ordinary formula classifier may group at a later stage.
+        ch._pdf2zh_noisy_scan_em = em
+        if previous is not None:
+            gap = ch.x0 - previous.x1
+            if (
+                region != cls
+                or not -0.35 * em <= gap <= 1.15 * em
+                or abs(ch.y0 - previous.y0) > 0.50 * em
+            ):
+                finish_word()
+                finish_phrase()
+            elif gap > 0.14 * em:
+                finish_word()
+        region = cls
+        if ch.get_text().strip():
+            word.append(ch)
+        else:
+            finish_word()
+        previous = ch
+    finish_word()
+    finish_phrase()
+    for occurrences in possible_scripts.values():
+        if len(occurrences) >= 2:
+            for glyphs, em in occurrences:
+                for ch in glyphs:
+                    ch._pdf2zh_scan_fragment = True
+                    ch._pdf2zh_math_em = em
+
+
+def _protect_grouped_scan_formulas(chars, layout, sizes):
+    """Copy the scan of parenthesized chemical notation, including a wrap.
+
+    Tiny subscript digits and decimal points can be recognized as letters.
+    Require repeated element symbols, a count and a continuation in the same
+    body region. Never turn OCR guesses into new chemical subscripts.
+    """
+    from pdf2zh.translation_quality import chemical_formula_elements
+
+    text = "".join(
+        ch.get_text() if is_hidden_ocr(ch) and len(ch.get_text()) == 1 else "\0"
+        for ch in chars
+    )
+    # In justified scan captions, OCR may split a single chain into
+    # several word boxes, or wrap it after a hyphen. Match only complete
+    # element sequences with a terminal count. Preserve the original pixels.
+    for match in re.finditer(
+        r"(?P<core>(?:[A-Z][a-z]?\d{0,3}-?){2,8}[A-Z][a-z]?\d{1,4})"
+        r"(?:\.\d{1,3}|[+−~][xyzδ„]?|o(?![a-z]))?",
+        text,
+    ):
+        core = match["core"].replace("-", "")
+        if len(set(chemical_formula_elements(core))) < 3:
+            continue
+        run = chars[match.start() : match.end()]
+        _mark_scan_chain(run, layout, sizes)
+    for match in re.finditer(
+        r"(?P<prefix>(?:[A-Z][a-z]?\d{0,3}){2,6})-?"
+        r"\((?P<group>(?:[A-Z][a-z]?[a-z0-9.~+±−-]{0,8}){2,6})\)"
+        r"\d{1,6}(?:[sδxyz](?![a-z]))?",
+        text,
+    ):
+        if (
+            not re.search(r"\d", match["prefix"])
+            or len(set(chemical_formula_elements(match["prefix"]))) < 2
+        ):
+            continue
+        atoms = re.findall(r"[A-Z][a-z]?", match["group"])
+        if len(set(atoms)) < 2 or any(not chemical_formula_elements(x) for x in atoms):
+            continue
+        _mark_scan_chain(chars[match.start() : match.end()], layout, sizes)
+
+
+def _mark_scan_chain(run, layout, sizes):
+    regions = {
+        (
+            int(layout[int(ch.y0), int(ch.x0)])
+            if 0 <= ch.y0 < layout.shape[0] and 0 <= ch.x0 < layout.shape[1]
+            else -1
+        )
+        for ch in run
+    }
+    if len(regions) != 1 or not regions.issubset(sizes):
+        return
+    em = sizes[next(iter(regions))]
+    wraps = 0
+    for a, b in zip(run, run[1:]):
+        if (
+            a.get_text() == "-"
+            and a.x0 - b.x0 > 4 * em
+            and 0.65 * em < a.y0 - b.y0 < 1.8 * em
+        ):
+            wraps += 1
+            if wraps > 1:
+                return
+        elif abs(a.y0 - b.y0) > 0.48 * em or not -0.3 * em <= b.x0 - a.x1 <= 1.65 * em:
+            return
+    for ch in run:
+        ch._pdf2zh_scan_fragment = True
+        ch._pdf2zh_math_em = em
+
+
 def recover_scan_gap_fragments(
     ltpage: Any, background: ScanBackground, layout: np.ndarray
 ) -> None:
@@ -221,10 +576,31 @@ def recover_scan_gap_fragments(
 
 
 def scan_text_bounds(
-    chars: list[Any], background: ScanBackground
+    chars: list[Any], background: ScanBackground, *, fragment=False
 ) -> tuple[float, float, float, float]:
     """Pad OCR boxes just enough to cover scan ink outside the font metrics."""
     em = max(float(char.size) for char in chars)
+    math_row = all(hasattr(ch, "_pdf2zh_math_em") for ch in chars)
+    noisy_row = (
+        fragment
+        and len(chars) <= 60
+        and all(hasattr(ch, "_pdf2zh_noisy_scan_em") for ch in chars)
+        and max(ch.y0 for ch in chars) - min(ch.y0 for ch in chars)
+        <= 0.58 * chars[0]._pdf2zh_noisy_scan_em
+    )
+    if math_row or noisy_row:
+        typical = float(
+            chars[0]._pdf2zh_math_em if math_row else chars[0]._pdf2zh_noisy_scan_em
+        )
+        baseline = float(np.median([ch.y0 for ch in chars]))
+        # An oversized OCR tilde can otherwise copy a complete word from
+        # the line above. Restrict the clip to this row's script area.
+        return (
+            max(0.0, min(ch.x0 for ch in chars) - 0.14 * typical),
+            max(0.0, baseline - 0.23 * typical),
+            min(background.width, max(ch.x1 for ch in chars) + 0.14 * typical),
+            min(background.height, baseline + (0.99 if noisy_row else 1.06) * typical),
+        )
     pad = max(0.75, 0.18 * em)
     return (
         max(0.0, min(float(char.x0) for char in chars) - pad),
@@ -247,18 +623,47 @@ def scan_line_mask_ops(chars: list[Any], background: ScanBackground) -> str:
                 break
         else:
             lines.append([char])
+    # On a noisy OCR layer individual word boxes can drift into the ink
+    # of the word itself. Neighbouring justified rows bound the correction.
+    # Keep the old compact masks for short labels, regular scans and art.
+    noisy = (
+        len(lines) >= 4
+        and len(chars) >= 65
+        and len({round(float(ch.size), 2) for ch in chars}) >= 8
+    )
     bounds = []
+    if noisy:
+        typical = float(np.median([ch.size for ch in chars]))
+        column_left = float(np.median([min(ch.x0 for ch in line) for line in lines]))
+        column_right = float(
+            np.percentile([max(ch.x1 for ch in line) for line in lines], 75)
+        )
+
+    def add_mask(run):
+        x0, y0, x1, y1 = scan_text_bounds(run, background)
+        if noisy and len(run) >= 10 and x1 - x0 > 5 * typical:
+            if 0 < x0 - column_left < 0.8 * typical:
+                x0 = column_left
+            if 0 < column_right - x1 < 0.8 * typical:
+                x1 = column_right
+            x0 = max(0, x0 - 0.18 * typical)
+            x1 = min(background.width, x1 + 0.18 * typical)
+        bounds.append((x0, y0, x1, y1))
+
     for line in lines:
         run: list[Any] = []
         for char in sorted(line, key=lambda item: float(item.x0)):
             if run and float(char.x0) - max(float(item.x1) for item in run) > (
-                1.5 * max(float(char.size), float(run[-1].size))
+                max(
+                    1.5 * max(float(char.size), float(run[-1].size)),
+                    2.6 * typical if noisy else 0,
+                )
             ):
-                bounds.append(scan_text_bounds(run, background))
+                add_mask(run)
                 run = []
             run.append(char)
         if run:
-            bounds.append(scan_text_bounds(run, background))
+            add_mask(run)
     # LTChar deliberately has no font descent in pdf2zh. Follow connected ink
     # below each compact line until paper resumes, without sweeping across the
     # whitespace separating it from a caption rule or the following line.

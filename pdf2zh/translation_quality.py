@@ -11,6 +11,37 @@ from decimal import Decimal
 from pdf2zh.line_breaking import iter_protected_literals
 from pdf2zh.source_segmentation import statistical_abbreviation_spans
 
+_NON_CHINESE_WORD = re.compile(
+    r"[Ѐ-ӿ]{2,}|[ぁ-ゖァ-ヺ]{2,}|[가-힣]{2,}|[א-ת]{2,}|"
+    r"[ء-ي]{2,}|[ก-๎]{2,}|[ऀ-ॿ]{2,}"
+)
+
+
+def has_unexpected_script_in_chinese(source: str, target: str) -> bool:
+    """Reject new foreign prose, including one bad item in a mixed batch.
+
+    Retain proper names and quotations already present in the source. Greek
+    variables, isolated symbols and Latin scientific names are not evidence
+    that a response switched language.
+    """
+    words = _NON_CHINESE_WORD.findall(target)
+    if not words:
+        return False
+    source_words = {word.casefold() for word in _NON_CHINESE_WORD.findall(source)}
+    added = [word for word in words if word.casefold() not in source_words]
+    if not added:
+        return False
+    # Japanese prose shares most of its characters with Chinese. A newly
+    # generated run of grammatical hiragana is stronger evidence than Han
+    # character counts. A cited Japanese spelling already in the source is safe.
+    if any(re.search(r"[ぁ-ゖ]{3,}", word) for word in added):
+        return True
+    count = sum(map(len, added))
+    if not re.search(r"[\u3400-\u9fff\uf900-\ufaff]", target):
+        return count >= 3
+    return count >= 10 or (len(added) >= 2 and count >= 6)
+
+
 _FORMULA_PLACEHOLDER_RE = re.compile(r"\{\{v\d+\}\}|\{v\d+\}", re.IGNORECASE)
 _INTERNAL_MARKER_RE = re.compile(
     r"\[\[PDF2ZH_(?:FLOW|ITALIC|REF_BOUNDARY)[^\]]*\]\]",
@@ -187,12 +218,24 @@ def mask_reference_formulas(source: str, target: str) -> tuple[str, str] | None:
     formula, not a sequence of leftover English words. Keep the same complete
     token (including any protected minus sign) in the translated title.
     """
-    for symbol in re.findall(r"\b[A-Z][a-z]/[A-Z][a-z]\b", source):
-        if not all(s in _CHEMICAL_ELEMENTS for s in symbol.split("/")):
+    # An interface between two materials can contain a protected separator
+    # in place of the slash. Both sides must parse entirely as elements and
+    # survive unchanged, including the identity of the separator.
+    interface = re.compile(
+        r"(?<![A-Za-z0-9])((?:[A-Z][a-z]?){1,6})(?:/|\{v\d+\})"
+        r"((?:[A-Z][a-z]?){1,6})(?![A-Za-z0-9])"
+    )
+    for match in list(interface.finditer(source)):
+        if not all(
+            len(s) >= 2 and chemical_formula_elements(s) for s in match.groups()
+        ):
             continue
-        if target.count(symbol) != source.count(symbol):
+        symbol = re.compile(
+            r"(?<![A-Za-z0-9])" + re.escape(match[0]) + r"(?![A-Za-z0-9])"
+        )
+        if len(symbol.findall(target)) != len(symbol.findall(source)):
             return None
-        source, target = source.replace(symbol, " "), target.replace(symbol, " ")
+        source, target = symbol.sub(" ", source), symbol.sub(" ", target)
     tokens = re.finditer(r"(?<![A-Za-z0-9])(?:[A-Za-z0-9()+−–-]|\{v\d+\})+", source)
     for token in tokens:
         value = token[0]
@@ -575,9 +618,26 @@ def is_spectroscopy_peak_list(text: str) -> bool:
 
 
 def is_measurement_unit_fragment(text: str) -> bool:
-    """Recognize closed velocity and CYP-abundance units with outer punctuation."""
+    """Recognize complete scientific unit fragments with outer punctuation."""
     punctuation = r"[\s()[\]{},.;:!?（）［］，。；：！？]*"
     if re.fullmatch(r"\s*(?:\{v\d+\}|\{\{v\d+\}\})?\s*[kMG]?Hz[.,;)]?\s*", text):
+        return True
+    # Carbon or oil equivalents normalized by floor area and time are
+    # compound units even if the time denominator is printed as a word.
+    if re.fullmatch(
+        r"\s*(?:(?:CO[2₂]eq|Oileq)\s*(?:\*|·|×)\s*)?"
+        r"(?:kg|[kM]?Wh|[kMG]?J)\s*/\s*"
+        r"(?:m[2²]\s*/\s*(?:yr|year)|(?:yr|year)\s*/\s*m[2²])\s*",
+        text,
+    ):
+        return True
+    # Concentration per mass, e.g. a carbon-cycle conversion factor.
+    # The reciprocal exponent can include the closing parenthesis as a run.
+    if re.fullmatch(
+        rf"{punctuation}pp[mbt]v?\s+[kMGTPE]?[gt](?:C|CO2)?"
+        rf"\s*(?:\{{v\d+\}}|\^?[-−]1|⁻¹){punctuation}",
+        text,
+    ):
         return True
     return (
         re.fullmatch(
@@ -588,8 +648,1096 @@ def is_measurement_unit_fragment(text: str) -> bool:
     )
 
 
+_QUANTITY_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9.])(?P<number>(?:\d+\.)?\d+)\s*"
+    r"(?P<unit>(?:[pmnfμµukMG]?(?:g|mol|U|J|W|N)\s+)?"
+    r"[pmnfμµukMG]?(?:L|l|g|m|s|mol|K|Hz))?\s*"
+    r"(?P<token>\{v\d+\}|\{\{v\d+\}\})"
+)
+
+
+def measured_quantity_matches(text: str, values: dict[str, str]):
+    """Bind a number to the protected unit or exponent that follows it.
+
+    A translation can preserve every token in order but swap the quantities
+    on either side. Use only recognized units and exponents, never an
+    arbitrary equation, footnote number or label.
+    """
+    for match in _QUANTITY_TOKEN.finditer(text):
+        if "\n" in match[0] or "\r" in match[0]:
+            continue
+        token = match["token"]
+        formula = values.get(token, "").strip()
+        unit = match["unit"] or ""
+        if unit:
+            if not re.fullmatch(
+                r"(?:\^\{[−-][1-4]\}|[−-][1-4]|⁻[¹²³⁴])[),.;]?", formula
+            ):
+                continue
+        elif not re.fullmatch(
+            r"(?:[pmnfμµukMGT]?(?:L|M|g|s|mol|Hz|V|W|J|A|Pa|m)|(?:[°◦]|\^\{[°◦]\})[CF])[),.;]?",
+            formula,
+        ):
+            continue
+        yield match
+
+
+def measurement_bindings(text: str, values: dict[str, str]) -> Counter:
+    return Counter(
+        (m["token"], m["number"], "".join((m["unit"] or "").split()))
+        for m in measured_quantity_matches(text, values)
+    )
+
+
+def normalize_scientific_reflow(
+    source: str, target: str, values: dict[str, str]
+) -> str:
+    """Apply post-translation checks that need both the source and the drawn atoms."""
+    # An English "ref." is frequently separated from its number by a
+    # protected thin space. Its punctuation is not a Chinese full stop.
+    for ref in re.finditer(r"\brefs?\.\s*(\{v\d+\})(?P<close>\)?)\.", source, re.I):
+        mark = ref[1]
+        if not re.fullmatch(r"\s*\d{1,4}\s*", values.get(mark, "")):
+            continue
+        label = r"((?:文献|参考文献)\s*" + re.escape(mark) + r")"
+        if ref["close"]:
+            target = re.sub(label + r"。(?=[）)]。)", r"\1", target)
+        elif re.search(r"\b(?:in|of|from)\s*$", source[: ref.start()], re.I):
+            target = re.sub(label + r"。(?=中(?:的|所|给出|采用))", r"\1", target)
+    if "Josephson junction" in source and "sub x//" in source:
+        stack = re.compile(
+            r"(?<![A-Za-z])([A-Z][a-z]?)/([A-Z][a-z]?O)/\s*sub\s+x//\1(?![A-Za-z])"
+        )
+        if stack.findall(source) == stack.findall(target):
+            target = stack.sub(r"\1/\2ₓ/\1", target)
+    # A reference can wrap inside its abbreviated journal name. Rejoin
+    # only the confirmed journal and complete volume/page/year sequence.
+    if "Laser Pho-" in source:
+        for tail in re.finditer(
+            r"\bLaser Pho-\s+ton\. Rev\. \d{1,3},\s*\d{2,7}(?:[–-]\d{2,7})? \((?:19|20)\d{2}\)",
+            source,
+        ):
+            if target.count(tail[0]) == source.count(tail[0]):
+                target = target.replace(
+                    tail[0], re.sub(r"Pho-\s+ton\.", "Photon.", tail[0])
+                )
+    # In a long paragraph the model may keep the count token in order
+    # but leave it alone after the final full stop. Require the exact
+    # source noun and a single matching target clause before moving it.
+    count = re.search(
+        r"(?P<label>\{v\d+\})\s+phys(?:-\s*)?ical errors on consecutive rounds "
+        r"are needed to generate a logical error\.\s*$",
+        source,
+    )
+    if count:
+        mark = count["label"]
+        if source.count(mark) == target.count(mark) == 1 and re.fullmatch(
+            r"[a-zA-Z][−+-]\d{2,5}", values.get(mark, "").replace(" ", "")
+        ):
+            target = re.sub(
+                r"需要(?:在)?连续轮次中出现物理错误([，,]才能产生逻辑错误。)\s*"
+                + re.escape(mark)
+                + r"\s*$",
+                "需要在连续轮次中出现" + mark + r"个物理错误\1",
+                target,
+            )
+    if (
+        source.startswith("Received:")
+        and "Accepted:" in source
+        and re.fullmatch(
+            r"Received:\s+\d+ [A-Za-z]+ \d{4}\s+(?:Revised:\s+\d+ [A-Za-z]+ \d{4}\s+)?"
+            r"Accepted:\s+\d+ [A-Za-z]+ \d{4}",
+            source.strip(),
+        )
+    ):
+        target = re.sub(
+            r"(?<=日)[ \t]*(?=(?:修订|修回|接收|接受)(?:日期)?[：:])", "；", target
+        )
+    if re.search(
+        r"\sCorrespondence:\s+[^@()\n]{3,65}\s*\([^@\s]+@[^@\s]+\)\s*$", source
+    ):
+        contact = re.search(
+            r"(?<=[\u3400-\u9fff])[ \t]*((?:通讯|通信)作者[：:])", target
+        )
+        if contact and len(re.findall(r"(?:通讯|通信)作者[：:]", target)) == 1:
+            target = target[: contact.start()] + "\n" + target[contact.start(1) :]
+    if "。[" in target or "。 [" in target:
+        for literal in iter_protected_literals(source):
+            cite = source[literal.start : literal.end]
+            if (
+                literal.kind == "journal"
+                and source.count(cite) == target.count(cite) == 1
+                and re.search(r"\bet al\.\s*$", source[: literal.start])
+                and re.match(r"[.,]", source[literal.end :])
+            ):
+                target = re.sub(
+                    r"(?<=[\u3400-\u9fff])。\s*(?=" + re.escape(cite) + r"[，。])",
+                    "",
+                    target,
+                )
+    target = normalize_circuit_family(source, target)
+    target = normalize_overlap_definition(source, target, values)
+    target = normalize_project_names(source, target, values)
+    target = normalize_list_cross_reference(source, target)
+    # A single math-font run can contain the end of an aside, a
+    # semicolon and the start of the next numbered step: ");(3".
+    # Prevent an inserted sentence stop between that label and its text.
+    for label in re.finditer(r"(\{v\d+\})\)\s+[A-Z][a-z]{2,}\b", source):
+        token = label[1]
+        step = re.fullmatch(r"\)\s*;\s*\(([2-9]|[1-9]\d)", values.get(token, ""))
+        if (
+            step
+            and source.count(token) == target.count(token) == 1
+            and f"({int(step[1])-1})" in source[: label.start()]
+        ):
+            target = re.sub(
+                re.escape(token) + r"[)）]。?(?=[\u3400-\u9fff])",
+                # Normal CJK line breaking can now keep the closers
+                # with the preceding word and the list label together.
+                f"）；（{step[1]}）",
+                target,
+            )
+    target = normalize_panel_closers(source, target, values)
+    # In some publisher files the closing mark of a supplementary
+    # locator is absent. Restore it in the translated sentence only
+    # when the section identifier and the following stop agree.
+    if target.count("（") + target.count("(") == 1 + target.count("）") + target.count(
+        ")"
+    ):
+        for ref in re.finditer(
+            r"\(Supplemen-?\s*tary Information section\s*(\{v\d+\})\.\s+[A-Z]", source
+        ):
+            key = ref[1]
+            if source.count(key) == target.count(key) == 1 and re.fullmatch(
+                r"\s*\d{1,3}[A-Z]", values.get(key, "")
+            ):
+                amended = re.sub(
+                    r"([（(]补充(?:信息|材料)第\s*" + re.escape(key) + r"\s*节)(?=。)",
+                    r"\1）",
+                    target,
+                )
+                if amended != target:
+                    target = amended
+                    break
+    target = normalize_formula_closers(source, target, values)
+    return normalize_linear_thresholds(source, target, values)
+
+
+def continued_note_fragment(head, body, remaining, opening, translated):
+    """Keep a multi-sentence parenthesis open across a physical page edge."""
+    if (
+        re.fullmatch(r"\s*\(Note:\s*", head, re.I)
+        and re.fullmatch(r"\s*[（(]注(?:意)?[：:]\s*", opening)
+        and not re.search(r"[()（）]", body)
+        and re.fullmatch(r"[^()（）]+[。！？][）)]", translated)
+        and re.match(r"^\s*[A-Z][^()（）]{8,480}[.!?]\)", remaining)
+    ):
+        return translated[:-1]
+    return translated
+
+
+def normalize_overlap_definition(source, target, values):
+    """Keep an explicit definition outside the list of applied operations."""
+    token = r"\{v\d+\}"
+    for match in re.finditer(
+        rf"\boverlap between ({token}) before and after the application of ({token}),\s*"
+        rf"({token}),\s*where\s+({token})\s+denotes\b",
+        source,
+        re.I,
+    ):
+        state, action, definition, identity = match.groups()
+        if not re.search(r"≡|≜|:=", values.get(definition, "")) or any(
+            source.count(t) != 1 or target.count(t) != 1 for t in match.groups()
+        ):
+            continue
+        phrase = (
+            r"("
+            + re.escape(state)
+            + r"\s*在(?:施加|应用)\s*"
+            + re.escape(action)
+            + r")\s*、\s*"
+            + re.escape(definition)
+            + r"\s*(?:之前(?:与|和)之后|前后)的重叠(?=，其中\s*"
+            + re.escape(identity)
+            + r")"
+        )
+        target = re.sub(phrase, lambda m: m[1] + "前后的重叠，即" + definition, target)
+    return target
+
+
+def align_square_lattice_terms(sources, targets, *, established=False):
+    """Use one label for a square plaquette without conflating it with a unit cell."""
+    if not established:
+        established = any(
+            re.search(
+                r"\b(?:square plaquettes?|four qubits (?:in|on) (?:a|the) plaquette"
+                r"|four qubits arranged in a 2\s*(?:×\s*2|\{v\d+\})\s*plaquette)\b",
+                text,
+                re.I,
+            )
+            for text in sources
+        )
+    if not established:
+        return False
+    term = re.compile(
+        r"(?:晶格\s*)?(?:(?<![a-zA-Z])plaquettes?(?![a-zA-Z])|小?方格(?:单元)?|元胞面?|晶胞)"
+    )
+    for i, (original, result) in enumerate(zip(sources, targets, strict=True)):
+        occurrences = len(re.findall(r"\bplaquettes?\b", original, re.I))
+        if (
+            occurrences
+            and re.search(r"[\u3400-\u9fff]", result)
+            and not re.search(r"\b(?:triangular|hexagonal|honeycomb)\b", original, re.I)
+        ):
+            # The same paragraph may also discuss a unit cell. Only the
+            # unambiguous English word can be changed in that case.
+            targets[i] = re.sub(
+                r"(?:晶格\s*)?(?<![A-Za-z])plaquettes?(?![A-Za-z])", "方格单元", result
+            )
+        if (
+            not occurrences
+            or not re.search(r"[\u3400-\u9fff]", result)
+            or re.search(
+                r"\b(?:unit cells?|triangular|hexagonal|honeycomb)\b", original, re.I
+            )
+            or len(term.findall(result)) != occurrences
+        ):
+            continue
+        targets[i] = term.sub("方格单元", result)
+    return True
+
+
+def align_wrapped_comparisons(sources, targets, paragraphs):
+    """Repair the link between two independently translated caption columns."""
+    for i, left in enumerate(sources[:-1]):
+        if (
+            paragraphs[i].region_kind != "figure_caption"
+            or not re.search(r"\bis\s+(?:roughly|approximately|nearly)\s*$", left)
+            or not re.search(r"[\u3400-\u9fff](?:大约|大致|近似)\s*$", targets[i])
+        ):
+            continue
+        j = next(
+            (k for k in range(i + 1, min(i + 4, len(sources))) if sources[k].strip()),
+            None,
+        )
+        if j is None or paragraphs[j].region_kind != "figure_caption":
+            continue
+        a, b = paragraphs[i], paragraphs[j]
+        if b.x0 < a.x1 or abs(a.y1 - b.y1) > a.size:
+            continue
+        source = re.match(
+            r"\s*the same for ([^,.;]{2,108}),\s*(?:yet|but)\s+[^.]{2,65}\bis not\.",
+            sources[j],
+        )
+        translated = re.match(
+            r"\s*对于([^，。]{1,78})，情况也?相同，但([^，。]+)并非如此。", targets[j]
+        )
+        if source and translated:
+            markers = _FORMULA_PLACEHOLDER_RE.findall(source[1])
+            if len(markers) >= 2 and markers == _FORMULA_PLACEHOLDER_RE.findall(
+                translated[1]
+            ):
+                targets[i] = re.sub(r"(?:大约|大致|近似)\s*$", "", targets[i])
+                targets[j] = (
+                    f"在{translated[1]}下近似相同，但{translated[2]}则不同。"
+                    + targets[j][translated.end() :]
+                )
+
+
+def normalize_project_names(source, target, values):
+    """Keep a resource's expansion intact and its replacement direction explicit."""
+    token = r"\{v\d+\}"
+    for m in re.finditer(rf"({token})\s+\(({token})\s+({token})\)", source):
+        label, first, last = m.groups()
+        if (
+            not re.fullmatch(r"[A-Z]{3,12}", values.get(label, ""))
+            or not re.fullmatch(
+                r"(?:[A-Z][A-Za-z-]+ +){2,6}(?:of|for|on|in)", values.get(first, "")
+            )
+            or not re.fullmatch(
+                r"[A-Z][A-Za-z-]+(?: +[A-Z][A-Za-z-]+){1,5}", values.get(last, "")
+            )
+            or any(source.count(k) != 1 for k in m.groups())
+            or first in target
+            or target.count(last) != 1
+            or target.count(label) != 1
+        ):
+            continue
+        pattern = (
+            re.escape(label)
+            + r"\s*[（(][^{}()（）。，]{0,25}"
+            + re.escape(last)
+            + r"[^{}()（）。，]{0,25}[)）]"
+        )
+        target = re.sub(pattern, lambda _: f"{label}（{first} {last}）", target)
+    for m in re.finditer(
+        rf"({token})\s+has\s+been\s+superseded\s+by\s+({token})\s+\(({token}),", source
+    ):
+        previous, name, acronym = m.groups()
+        if (
+            not re.fullmatch(r"[A-Z]{2,12}", values.get(previous, ""))
+            or not re.fullmatch(
+                r"[A-Z][a-z]+(?: +[A-Za-z-]+){2,10}", values.get(name, "")
+            )
+            or not re.fullmatch(r"[A-Z]{2,12}\)", values.get(acronym, ""))
+            or any(source.count(k) != 1 or target.count(k) != 1 for k in m.groups())
+        ):
+            continue
+        phrase = (
+            re.escape(previous)
+            + r"\s*已被\s*"
+            + re.escape(name)
+            + r"\s*[（(]"
+            + re.escape(acronym)
+        )
+        target = re.sub(phrase + r"(?=[，,]由)", lambda hit: hit[0] + "取代", target)
+    return target
+
+
+def normalize_circuit_family(source: str, target: str) -> str:
+    """Restore the source's coined name when a translated noun was invented."""
+    if re.search(r"\bqudits?\b", source, re.I) and not re.search(
+        r"\bqubits?\b", source, re.I
+    ):
+        # A d-level system is not limited to the two levels of a qubit.
+        target = re.sub(r"量子多能级系统|量子比特|量子位(?:元)?(?!移)", "qudit", target)
+        target = re.sub(r"\bqudit(?=\{v\d+\})", "qudit ", target)
+        target = re.sub(r"(?<=[\u3400-\u9fff])qudit(?=\{v\d+\})", "qudit ", target)
+    if re.search(r"\b(?:fluxonium|ﬂuxonium)s?\b", source, re.I):
+        # Fluxonium is a circuit family. A flux quantum and a flux qubit
+        # have different meanings and must keep their own terminology.
+        target = re.sub(
+            r"(?<!磁)通量子(?=量子比特|量子位|器件|电路|比特)", "fluxonium", target
+        )
+        if re.search(r"\b(?:two|both) (?:fluxonium|ﬂuxonium)s\b", source, re.I):
+            target = re.sub(r"(?<=两个)通量子(?!\s*磁通)", "fluxonium", target)
+    if (
+        re.search(r"\bairbridges?\b", source, re.I)
+        and re.search(
+            r"\b(?:resonators?|CPW|microwave|transmission line)\b", source, re.I
+        )
+        and re.search(r"[\u3400-\u9fff]", target)
+    ):
+        target = re.sub(
+            r"(?<![a-zA-Z0-9_/.-])airbridges?(?![a-zA-Z0-9_/-])", "空气桥", target
+        )
+    if (
+        "fluxoinum" in target
+        and re.search(r"\bfluxoinum\b", source)
+        and re.search(r"\bfluxonium\s+(?:qubits?|states?|anharmonicity)\b", source)
+    ):
+        target = re.sub(r"(?<![A-Za-z])fluxoinum(?![A-Za-z])", "fluxonium", target)
+    if "跨蒙" not in target or "跨蒙" in source:
+        return target
+    invented = re.compile(r"跨蒙(?=量子(?:比特|位元))")
+    latin = re.compile(r"(?<![A-Za-z])transmons?(?![A-Za-z])", re.I)
+    if len(latin.findall(source)) != len(invented.findall(target)) + len(
+        latin.findall(target)
+    ):
+        return target
+    return invented.sub("transmon", target)
+
+
+def normalize_list_cross_reference(source: str, target: str) -> str:
+    """Drop a stray prose closer between a complete list and a separate aside.
+
+    Check the same list, trailing cross-reference, and unmatched delimiter on
+    both sides. Even a single formula or an incomplete sentence can supply
+    an opener on a different line, so leave those cases alone.
+    """
+    if re.search(r"\]\)\s*,", source):
+        orphan = re.search(
+            r"(?P<ref>\[\d+(?:[,–-]\s*\d+)*\])\)\s*,\s*(?:and|but|which|while)\s+",
+            source,
+        )
+        if orphan:
+            label = orphan["ref"]
+            match = re.search(
+                re.escape(label) + r"\s*([)）])\s*[,，](?:并|且|但|其|这|而)", target
+            )
+            if match and source.count(label) == target.count(label) == 1:
+                src_clause = source[: orphan.start()].rsplit(". ", 1)[-1]
+                dst_clause = target[: match.start()].rsplit("。", 1)[-1]
+                if (
+                    re.match(r"^[A-Z][a-z]+\s", src_clause.lstrip())
+                    and len(src_clause.split()) >= 7
+                    and len(re.findall(r"[\u3400-\u9fff]", dst_clause)) >= 7
+                    and not re.search(r"[{}()（）]", src_clause + dst_clause)
+                    and source.count(")") == source.count("(") + 1
+                    and target.count(")") + target.count("）")
+                    == target.count("(") + target.count("（") + 1
+                ):
+                    return target[: match.start(1)] + target[match.end(1) :]
+    if not re.search(r"\)\s*\(see\s+", source, re.I):
+        return target
+    match = re.search(
+        r",\s+including\s+[^(){}.!?]{4,350},\s+and\s+[\w -]{2,90}"
+        r"(?P<orphan>\))\s*\(see\s+(?P<kind>Appendix|Section)\s+(?P<ref>[A-Z]|\d+)\)\.",
+        source,
+        re.I,
+    )
+    if match is None:
+        return target
+    boundary = source.rfind(". ", 0, match.start())
+    if "{v" in source[boundary + 2 if boundary >= 0 else 0 : match.end()]:
+        return target
+    kind = "附录" if match["kind"].lower() == "appendix" else "节"
+    translated = re.search(
+        r"包括[^()（）{}。！？]{3,300}(?:以及|和|及|、)[^()（）{}。！？]{2,70}"
+        r"(?P<orphan>[)）])\s*[(（]参?见\s*"
+        + kind
+        + r"\s*"
+        + re.escape(match["ref"])
+        + r"[）)]\s*。",
+        target,
+    )
+    if not translated:
+        return target
+    for text, hit in ((source, match), (target, translated)):
+        depth = 0
+        for i, ch in enumerate(text):
+            if i == hit.start("orphan"):
+                if depth:
+                    return target
+                continue
+            depth += int(ch in "(（") - int(ch in ")）")
+            if depth < 0:
+                return target
+        if depth:
+            return target
+    return target[: translated.start("orphan")] + target[translated.end("orphan") :]
+
+
+def normalize_panel_closers(source, target, values):
+    """Remove an extra bracket when a figure panel already supplies it."""
+    if "]" not in target and "］" not in target:
+        return target
+    if _FORMULA_PLACEHOLDER_RE.findall(source) != _FORMULA_PLACEHOLDER_RE.findall(
+        target
+    ):
+        return target
+    candidate = target
+    for reference in re.finditer(
+        r"\[\s*Fig(?:ure)?\.\s*(\d{1,3})\s*(\{v\d+\})(?!\s*[\]］])", source, re.I
+    ):
+        number, token = reference.groups()
+        if source.count(token) == target.count(token) == 1 and re.fullmatch(
+            r"\([a-zA-Z]\)\](?:[.,]\d+(?:,\d+)*)?", values.get(token, "")
+        ):
+            candidate = re.sub(
+                r"([\[［]\s*图\s*" + number + r"\s*" + re.escape(token) + r")\s*[\]］]",
+                r"\1",
+                candidate,
+            )
+    if target == candidate:
+        return target
+
+    def balanced(text):
+        depth = 0
+        for c in _FORMULA_PLACEHOLDER_RE.sub(lambda m: values.get(m[0], ""), text):
+            depth += int(c in "[［") - int(c in "]］")
+            if depth < 0:
+                return False
+        return depth == 0
+
+    return candidate if balanced(source) and balanced(candidate) else target
+
+
+def normalize_formula_closers(source: str, target: str, values: dict[str, str]) -> str:
+    """Drop only a proven duplicate prose parenthesis next to a protected glyph.
+
+    The translation model may see an unmatched opening mark in prose but
+    cannot see that the following formula already contains its closing mark.
+    Only the renderer has all actual glyphs. A natural double closer, an
+    incomplete source fragment, and balanced nested expressions stay intact.
+    """
+    if (
+        source == target
+        or "{v" not in source
+        or not re.search(r"\}[ \t]*[（(）)]|[)）][ \t]*\{v\d+\}|\}上的撇号", target)
+        or not re.search(r"[\u3400-\u9fff]", target)
+    ):
+        return target
+    markers = _FORMULA_PLACEHOLDER_RE.findall(source)
+    if (
+        not markers
+        or markers != _FORMULA_PLACEHOLDER_RE.findall(target)
+        or len(markers) != len(set(markers))
+    ):
+        return target
+    if any(token not in values for token in markers):
+        return target
+
+    def balance(text):
+        expanded = _FORMULA_PLACEHOLDER_RE.sub(lambda m: values[m[0]], text)
+        depth = 0
+        for c in expanded:
+            depth += int(c in "(（") - int(c in ")）")
+            if depth < 0:
+                return False
+        return depth == 0
+
+    if not balance(source) or balance(target):
+        return target
+    # An opaque formula can already contain both a closing delimiter
+    # and the sentence stop followed by a raised reference number.
+    for aside in re.finditer(
+        r"\((?:i\.e\.|e\.g\.),?\s*(\{v\d+\})\s+[A-Z][a-z]+\b", source
+    ):
+        token = aside[1]
+        if re.fullmatch(r"[^()（）]{1,90}\)\.\d{1,3}", values[token]):
+            fixed = re.sub(r"(" + re.escape(token) + r")\s*[)）]。", r"\1", target)
+            if fixed != target and balance(fixed):
+                return fixed
+    for prime in re.finditer(r"\bPrimes?\s*\((\{v\d+\})\s+in the axes\b", source, re.I):
+        mark = prime[1]
+        if values[mark] not in {"′)", "(cid:48))"}:
+            continue
+        amended = re.sub(
+            r"(坐标轴)中" + re.escape(mark) + r"(上的撇号)", r"\1\2（" + mark, target
+        )
+        if balance(amended):
+            return amended
+    # A wrapped equation can start with a literal "(1" just before two
+    # protected runs, e.g. a minus sign and "x)=(1-y)(1-z)". Only that
+    # exact pair, including the source's closing relation, disambiguates
+    # the literal from a parenthesized equation number.
+    for match in re.finditer(
+        r"[（(]\s*(\d+(?:\.\d+)?)\s*(\{v\d+\})\s*(\{v\d+\})", source
+    ):
+        number, operator, term = match.groups()
+        if values[operator].strip() not in {"+", "−", "-", "×", "÷", "/"}:
+            continue
+        if not re.match(r"[^()（）=]{1,80}[)）]\s*(?:=|≈|≤|≥)", values[term]):
+            continue
+        repaired = re.sub(
+            r"([（(]\s*"
+            + re.escape(number)
+            + r")\s*[)）](?=\s*"
+            + re.escape(operator)
+            + r"\s*"
+            + re.escape(term)
+            + r")",
+            r"\1",
+            target,
+        )
+        if balance(repaired):
+            return repaired
+    eligible = set()
+    starts = set()
+    for m in _FORMULA_PLACEHOLDER_RE.finditer(source):
+        value = values[m[0]].rstrip()
+        # Set membership can open a qualifier after the name of the
+        # operator, with a closing mark after its identity definition.
+        if (
+            re.search(r"\(\s*[∈∉]\s*\{[^{}]{1,160}\}\s*[,，]$", value)
+            and value.count("(") == value.count(")") + 1
+            and re.match(
+                r"\s+where\s+\{v\d+\}\s+(?:is|denotes)\s+[^()]{2,64}\)",
+                source[m.end() :],
+            )
+        ):
+            starts.add(m[0])
+        if (
+            value.endswith((")", "）"))
+            and value.count(")") + value.count("）")
+            == 1 + value.count("(") + value.count("（")
+            and not re.match(r"\s*[)）]", source[m.end() :])
+        ):
+            eligible.add(m[0])
+        # An inline expression can *start* the aside, with the final
+        # parenthesis after a condition. Keep any nested source pairs.
+        if (
+            value.startswith(("(", "（"))
+            and value.count("(") + value.count("（") == 1
+            and not re.search(r"[）)]", value)
+            and not re.search(r"[（(]\s*$", source[: m.start()])
+            and re.match(
+                r"\s+(?:with(?:out)?|at|for|if|when|in|under|before|after)\b[^()。!?]{1,160}\)",
+                source[m.end() :],
+                re.I,
+            )
+        ):
+            starts.add(m[0])
+    candidate = re.sub(
+        r"(\{v\d+\})[ \t]*[)）]", lambda m: m[1] if m[1] in eligible else m[0], target
+    )
+    if balance(candidate):
+        return candidate
+    candidate = re.sub(
+        r"(\{v\d+\})[ \t]*[（(](?=[\u3400-\u9fff])",
+        lambda m: m[1] if m[1] in starts else m[0],
+        candidate,
+    )
+    return candidate if balance(candidate) else target
+
+
+def normalize_measurement_closers(
+    source: str, target: str, values: dict[str, str]
+) -> str:
+    """Drop a proven duplicate closer after a unit or explicitly defined short title."""
+    if not any(value.endswith(")") for value in values.values()):
+        return target
+
+    def balance(text):
+        depth = minimum = 0
+        expanded = _FORMULA_PLACEHOLDER_RE.sub(lambda m: values.get(m[0], ""), text)
+        for char in expanded:
+            depth += int(char in "(（") - int(char in ")）")
+            minimum = min(minimum, depth)
+        return minimum, depth
+
+    low, final = balance(target)
+    if final >= 0 or low != final or balance(source) != (0, 0):
+        return target
+    candidate = target
+    for short in re.finditer(
+        r"\((?:1[0-9]{3}|20\d\d)[,;]\s*(?:hereafter|henceforth)\s+(?P<token>\{v\d+\})"
+        r"(?!\s*[)）])",
+        source,
+        re.I,
+    ):
+        token = short["token"]
+        if (
+            re.fullmatch(r"[A-Z]{2,12}\)", values.get(token, ""))
+            and source.count(token) == candidate.count(token) == 1
+        ):
+            candidate = re.sub(re.escape(token) + r"[ \t]*[)）]", token, candidate)
+    for match in measured_quantity_matches(source, values):
+        token = match["token"]
+        if (
+            not values[token].endswith(")")
+            or source.count(token) != 1
+            or candidate.count(token) != 1
+            or re.match(r"\s*[)）]", source[match.end() :])
+        ):
+            continue
+        candidate = re.sub(re.escape(token) + r"[ \t]*[)）]", token, candidate)
+    return candidate if balance(candidate) == (0, 0) else target
+
+
+def _linear_thresholds(source, values):
+    """Identify a range constraint on the independent variable of a linear trend."""
+    token = r"\{v\d+\}"
+    for match in re.finditer(
+        rf"\blinear increase of\s+(?P<y>{token})\s+with\s+(?P<x>{token})"
+        rf"\s+for\s+(?P<bound>{token})\s+(?P<unit>[npμµm]?s|[kMG]?Hz|[mμ]?V)\b",
+        source,
+    ):
+        y, x, bound, unit = match.groups()
+        variable = values.get(x, "").strip()
+        if (
+            values.get(y)
+            and len({y, x, bound}) == 3
+            and re.fullmatch(r"[a-zA-Zα-ωΑ-Ω](?:_\{?\w{1,8}\}?)?", variable)
+            and re.fullmatch(
+                re.escape(variable) + r"\s*[<>≤≥]\s*[+-]?\d+(?:\.\d+)?",
+                values.get(bound, "").strip(),
+            )
+        ):
+            yield y, x, bound, unit
+
+
+def normalize_linear_thresholds(source, target, values):
+    """An inequality describes the range of the fit, not elapsed time."""
+    if "持续" not in target:
+        return target
+    for y, x, bound, unit in _linear_thresholds(source, values):
+        if any(t.count(k) != 1 for t in (source, target) for k in (y, x, bound)):
+            continue
+        trend = re.escape(y) + r"\s*随\s*" + re.escape(x) + r"\s*线性(?:增加|增长|增大)"
+        target = re.sub(
+            "("
+            + trend
+            + r")[，,]\s*持续\s*("
+            + re.escape(bound)
+            + r"\s*"
+            + unit
+            + r")(?![A-Za-z])",
+            r"当\2时，\1",
+            target,
+        )
+    return target
+
+
+def reordered_measurement_groups(source, target, values):
+    """Yield only locally verified groups whose Chinese roles remain explicit.
+
+    The measurement and its operands must match independently. An unlabelled
+    permutation or a changed identifier is not sufficient evidence.
+    """
+    token = r"\{v\d+\}"
+    # The distance can precede the scaling law in Chinese. Require
+    # explicit roles, direction of change and the exact two references.
+    for m in re.finditer(
+        rf"\blogi-?\s*cal errors can be exponentially suppressed as\s+({token})"
+        rf"\s+by increas-?\s*ing code distance\s+({token})",
+        source,
+        re.I,
+    ):
+        law, distance = m.groups()
+        if re.fullmatch(r"[a-zA-Z]", values.get(distance, "")) and re.search(
+            r"(?:通过|藉由)增加(?:编码距离|码距)\s*"
+            + re.escape(distance)
+            + r"\s*[，,]\s*逻辑错误可(?:以)?按\s*"
+            + re.escape(law)
+            + r"\s*指数级(?:地)?(?:受到)?抑制",
+            target,
+        ):
+            yield (law, distance), (distance, law)
+    # "a rotation on the transition" permits the transition before
+    # the rotation axis in Chinese, with the same local pair and verb.
+    for m in re.finditer(
+        rf"({token})\s*rotation on the ({token}) transition\b",
+        source,
+        re.I,
+    ):
+        axis, transition = m.groups()
+        negative = re.search(
+            r"\bnegative(?:\[\[PDF2ZH_ITALIC_\d+_END\]\])?\s*$",
+            source[: m.start()],
+            re.I,
+        )
+        sign = (
+            r"(?:\[\[PDF2ZH_ITALIC_\d+_BEGIN\]\])?负(?:方向|向|的)?"
+            r"(?:\[\[PDF2ZH_ITALIC_\d+_END\]\])?\s*"
+            if negative
+            else ""
+        )
+        if (
+            re.fullmatch(r"[xyz][ˆ̂]-?", values.get(axis, ""))
+            and re.fullmatch(r"\|\d⟩↔\|\d⟩", values.get(transition, ""))
+            and re.search(
+                r"(?:在|对)\s*"
+                + re.escape(transition)
+                + r"\s*跃迁(?:上)?(?:施加|执行|进行)(?:一次)?\s*"
+                + sign
+                + re.escape(axis)
+                + r"\s*旋转",
+                target,
+            )
+        ):
+            yield (axis, transition), (transition, axis)
+    # Chinese puts the time clause before the state of a qubit.
+    # Verify the pulse number and value, ket, and exact subsystem in
+    # that order. An arbitrary operand swap still fails.
+    for m in re.finditer(
+        rf"({token}) is in ({token}) when the (first|second|third) ({token}) pulse is applied\b",
+        source,
+    ):
+        system, state, ordinal, pulse = m.groups()
+        number = {"first": "一", "second": "二", "third": "三"}[ordinal]
+        if (
+            re.fullmatch(r"q(?:_\{[A-Za-z0-9]+\})?", values.get(system, ""))
+            and re.fullmatch(r"(?:[|∣][012]+[⟩〉]|j[012]+i)", values.get(state, ""))
+            and re.fullmatch(r"(?:π|π/2)", values.get(pulse, ""))
+            and re.search(
+                r"施加第"
+                + number
+                + r"个\s*"
+                + re.escape(pulse)
+                + r"\s*脉冲时[，,]\s*"
+                + re.escape(system)
+                + r"\s*处于\s*"
+                + re.escape(state),
+                target,
+            )
+        ):
+            yield (system, state, pulse), (pulse, system, state)
+    # A code parameter triple may be split at the first thin space.
+    # Chinese puts "in Fig. ..." before the group. Keep each literal
+    # block size attached to its own dimension and distance, and allow
+    # only the matching figure label to cross the intact group.
+    if "[[" in source and "Fig." in source and "图" in target:
+        part = rf"\[\[(\d+),\s*({token})"
+        for match in re.finditer(
+            rf"{part}(?:\s+and\s+{part})?(?:\s+codes?)?\s+in\s+Fig\.\s*({token})",
+            source,
+        ):
+            size, first, other, second, figure = match.groups()
+            group = (first, second) if second else (first,)
+            if not re.fullmatch(r"\d+[a-z]?", values.get(figure, "")) or not all(
+                re.fullmatch(r"\d+,\s*\d+\]\]", values.get(t, "")) for t in group
+            ):
+                continue
+            pattern = (
+                r"图\s*"
+                + re.escape(figure)
+                + r"\s*中(?:的)?\s*\[\["
+                + size
+                + r",\s*"
+                + re.escape(first)
+            )
+            if second:
+                pattern += (
+                    r"\s*(?:和|与|及)\s*\[\[" + other + r",\s*" + re.escape(second)
+                )
+            if re.search(pattern + r"\s*(?:编|纠错)?码", target):
+                yield (*group, figure), (figure, *group)
+    # Two occurrences of the same variable can trade positions when
+    # the range qualifier precedes the measured linear relationship.
+    for m in re.finditer(
+        rf"\blinear in ({token}) throughout the range of ({token}) measured\b",
+        source,
+    ):
+        variable, span = m.groups()
+        if (
+            values.get(variable) == values.get(span)
+            and re.fullmatch(r"[A-Za-zα-ω]", values.get(variable, ""))
+            and re.search(
+                r"在(?:整个|测得的)\s*"
+                + re.escape(span)
+                + r"\s*(?:测量|整个)范围内[，,][^。，{}]{1,20}(?:随|与)\s*"
+                + re.escape(variable)
+                + r"\s*(?:变化)?(?:近似|近乎|几乎)?呈线性",
+                target,
+            )
+        ):
+            yield (variable, span), (span, variable)
+    # A Chinese description often puts the independent variable first.
+    # Require the same monotonic direction, operands, and physical roles.
+    for m in re.finditer(
+        rf"\ba (?P<change>decrease|increase) in separation between "
+        rf"(?P<a>{token}) and (?P<b>{token}) with increasing (?P<x>{token})",
+        source,
+    ):
+        change, a, b, x = m.groups()
+        direction = (
+            r"(?:减小|缩小|减小了)" if change == "decrease" else r"(?:增大|增加)"
+        )
+        if (
+            values.get(a)
+            and values.get(b)
+            and values.get(x)
+            and len({values[a], values[b], values[x]}) == 3
+            and re.search(
+                r"随着?\s*"
+                + re.escape(x)
+                + r"\s*(?:的)?(?:增加|增大|升高)[，,]\s*"
+                + re.escape(a)
+                + r"\s*(?:与|和)\s*"
+                + re.escape(b)
+                + r"\s*之间的(?:间隔|间距|距离|频率间隔)"
+                + direction,
+                target,
+            )
+        ):
+            yield (a, b, x), (x, a, b)
+    for m in re.finditer(
+        rf"\ban additional ({token}) gate applied to qubit ({token})\b", source
+    ):
+        gate, qubit = m.groups()
+        if (
+            re.fullmatch(r"[A-Z]|Q(?:_\{?\d+\}?|\d+)", values.get(qubit, ""))
+            and re.match(r"^[XYZH](?:\b|_)", values.get(gate, ""))
+            and re.search(
+                r"(?:对量子比特\s*"
+                + re.escape(qubit)
+                + r"\s*施加(?:一个)?额外的\s*"
+                + r"|施加到量子比特\s*"
+                + re.escape(qubit)
+                + r"\s*的额外\s*)"
+                + re.escape(gate)
+                + r"\s*门",
+                target,
+            )
+        ):
+            yield (gate, qubit), (qubit, gate)
+    for m in re.finditer(
+        rf"\bCalculated total (?P<axis>[XYZ]{{2}})[ -]interaction rate (?P<rate>{token}) "
+        rf"for a fixed drive amplitude \((?P<amp>{token}) (?P<unit>[kMG]?Hz)\)",
+        source,
+    ):
+        axis, rate, amp, unit = m.groups()
+        if re.search(
+            r"(?<!非)(?:在)?固定驱动(?:幅度|振幅)\s*[(（]"
+            + re.escape(amp)
+            + r"\s*"
+            + unit
+            + r"[)）]\s*(?:下|时)计算(?:得到|出)的总\s*"
+            + axis
+            + r"\s*相互作用(?:速率|率)(?:为)?\s*"
+            + re.escape(rate),
+            target,
+        ):
+            yield (rate, amp), (amp, rate)
+    # Chinese commonly places the physical mechanism before the gate
+    # construction. The two gates and the two state roles must be explicit
+    # on each side. The gate names themselves also need source font evidence.
+    for m in re.finditer(
+        rf"\bgeneralize the C(?P<base>{token}) gate to a C(?P<result>{token}) gate"
+        rf"(?: on our device)? by exploiting near-resonant inter(?:-\s*)?actions "
+        rf"of the (?P<a>{token}) and (?P<b>{token}) states\s*"
+        rf"(?:\[\d+(?:\s*[,–-]\s*\d+)*\])?,\s*i\.e\.,\s*(?P<condition>{token})",
+        source,
+        re.I,
+    ):
+        base, result, a, b, condition = m.groups()
+        if values.get(base) != "Z" or not re.fullmatch(
+            r"Z_(?:\{[φϕθ]\}|[φϕθ])", values.get(result, "")
+        ):
+            continue
+        if re.search(
+            r"利用\s*"
+            + re.escape(a)
+            + r"\s*态\s*(?:与|和)\s*"
+            + re.escape(b)
+            + r"\s*态(?:之间)?的近共振相互作用\s*(?:\[\d+(?:\s*[,–-]\s*\d+)*\])?[，,]\s*即\s*"
+            + re.escape(condition)
+            + r"\s*[，,]\s*将(?:器件上的)?\s*C"
+            + re.escape(base)
+            + r"\s*门推广(?:为|到)\s*C"
+            + re.escape(result)
+            + r"\s*门",
+            target,
+        ):
+            yield (base, result, a, b, condition), (a, b, condition, base, result)
+    for y, x, bound, unit in _linear_thresholds(source, values):
+        if re.search(
+            r"(?:当|对于|在)\s*"
+            + re.escape(bound)
+            + r"\s*"
+            + unit
+            + r"\s*(?:时|的情况)?[，,]\s*"
+            + re.escape(y)
+            + r"\s*随\s*"
+            + re.escape(x)
+            + r"\s*线性(?:增加|增长|增大)",
+            target,
+        ):
+            yield (y, x, bound), (bound, y, x)
+    for m in re.finditer(
+        rf"(?<!\d)(?P<lo>\d)\s*(?P<edge>{token})\s*(?P<hi>\d)\s*(?P<ket>{token})"
+        rf"\s+transition frequencies of\s+(?P<ids>{token}(?:,\s*{token}){{0,4}},?\s+and\s+{token})",
+        source,
+        re.I,
+    ):
+        ids = tuple(_FORMULA_PLACEHOLDER_RE.findall(m["ids"]))
+        if (
+            "↔" not in values.get(m["edge"], "")
+            or not re.fullmatch(
+                r"(?:j\s*i|[|∣]\s*[⟩〉>])", values.get(m["ket"], "").strip()
+            )
+            or any(
+                not re.fullmatch(r"Q(?:_\{\d+\}|_?\d+)", values.get(i, "")) for i in ids
+            )
+            or len(set(values[i] for i in ids)) != len(ids)
+        ):
+            continue
+        ordered = r"\s*(?:和|及|与|、|以及|與)\s*".join(map(re.escape, ids))
+        transition = (
+            re.escape(m["lo"])
+            + r"\s*"
+            + re.escape(m["edge"])
+            + r"\s*"
+            + re.escape(m["hi"])
+            + r"\s*"
+            + re.escape(m["ket"])
+        )
+        if re.search(
+            ordered + r"\s*的\s*" + transition + r"\s*(?:跃迁频率|躍遷頻率)", target
+        ):
+            pair = (m["edge"], m["ket"])
+            yield pair + ids, ids + pair
+    for m in re.finditer(
+        rf"\bMeasured\s+(?P<value>{token})\s+on\s+(?P<device>transmon\s+[A-Z])"
+        rf"\s*(?:\[[^\[\]{{}}]{{1,90}}\])?,\s+after applying (?:the indicated )?pairs of\s+"
+        rf"(?P<first>{token})\s+and\s+(?P<second>{token})\s+rotations to the ground state\b",
+        source,
+    ):
+        first, second = m["first"], m["second"]
+        if not all(
+            re.fullmatch(r"π(?:/[2-9])?", values.get(k, "")) for k in (first, second)
+        ):
+            continue
+        if re.search(
+            r"基态[^。；{}\n]{0,15}(?:施加|应用)[^。；{}\n]{0,10}"
+            + re.escape(first)
+            + r"\s*(?:和|与|及)\s*"
+            + re.escape(second)
+            + r"\s*旋转对(?:之)?后[，,]\s*测得\s*"
+            + re.escape(m["device"])
+            + r"\s*上的\s*"
+            + re.escape(m["value"]),
+            target,
+        ):
+            yield (m["value"], first, second), (first, second, m["value"])
+
+
+def chronological_measurement_pair(
+    source: str, target: str, values: dict[str, str], later: str, earlier: str
+) -> bool:
+    """Prove an adjacent 'B after A' -> '先 A 再 B' clause reversal.
+
+    Each amount must move as a whole with the original placeholder,
+    identifier and duration. Neither a naked number nor a generic change
+    of word order provides sufficient evidence.
+    """
+    if any(source.count(v) != 1 or target.count(v) != 1 for v in (later, earlier)):
+        return False
+    bound = measurement_bindings(source, values)
+    if {later, earlier} - {key[0] for key in bound}:
+        return False
+    if not bound <= measurement_bindings(target, values):
+        return False
+    source_marks = {m["token"]: m for m in _QUANTITY_TOKEN.finditer(source)}
+    target_marks = {m["token"]: m for m in _QUANTITY_TOKEN.finditer(target)}
+    for token in (earlier, later):
+        src, dst = source_marks[token], target_marks[token]
+        detail = re.match(
+            r"\s*([A-Za-z][A-Za-z0-9-]{1,26})\s+for\s+(\d+(?:\.\d+)?)\s*(h|min|s)\b",
+            source[src.end() :],
+        )
+        if not detail or not re.match(
+            rf"\s*{re.escape(detail[1])}(?![A-Za-z0-9-])[\u3400-\u9fff ]{{0,12}}"
+            rf"{re.escape(detail[2])}\s*{detail[3]}(?![A-Za-z])",
+            target[dst.end() :],
+        ):
+            return False
+    forward = source[source_marks[later].end() : source_marks[earlier].start()]
+    reverse = target[target_marks[earlier].end() : target_marks[later].start()]
+    return bool(
+        re.fullmatch(r"[^{}();,\n]{1,55}\bafter\b[^{}();,\n]{1,45}", forward)
+        and re.fullmatch(
+            r"[^{}()（）；。！？\n]{1,50}(?:后|後|再|然后|然後)[^{}()（）；。！？\n]{0,15}",
+            reverse,
+        )
+        and not re.search(r"之前|此前|先前|before", reverse)
+    )
+
+
+def is_measurement_gap(text: str, following: str) -> bool:
+    """Recognize a literal sample/quantity between two protected glyph runs.
+
+    The unit can be in the next run. In that case require the actual Unicode
+    content of that run rather than treating a bare number as unit evidence.
+    """
+    value = re.fullmatch(
+        r"\s*(?:\)\s*,\s*)?(?:\([ivxl]{1,5}\)\s*)?"
+        r"[A-Z]{2,8}(?:-[A-Z][a-z]?[A-Z]{1,6}s?)?\s*\(\s*"
+        r"\d+(?:\.\d+)?\s*(?P<unit>(?:U\s+)?[nmμµu]?(?:L|M|mol|g|s|Hz))?"
+        r"\s*(?P<end>\)\s*[,;]?)?\s*",
+        text,
+    )
+    if not value:
+        return False
+    if value["end"]:
+        return bool(value["unit"])
+    if value["unit"]:
+        return bool(re.match(r"(?:\^\{)?[−-]1", following))
+    return bool(
+        re.fullmatch(r"[nmμµu]?(?:L|M|mol|g|s|Hz)(?:\)\s*(?:[+,;])?)?", following)
+    )
+
+
 def is_math_expression_only(text: str) -> bool:
     """Recognize a closed mathematical operator expression around PDF formulas."""
+    if re.fullmatch(
+        r"\s*(?:\([ivxl]{1,6}\)\s*\{v\d+\}\s*,\s*\{v\d+\}\s*,\s*" r"\{v\d+\}[.;]?\s*)+",
+        text,
+    ):
+        # A coordinate triplet labelled with a Roman numeral is data.
+        return True
     number = r"[+−-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+−-]?\d+)?"
     unit = r"(?:[munpkMGTμµ]?(?:Hz|s|V|A|F|H|m|Ω|Ω|W|K)|eV|eÅ|%)"
     power = r"(?:\^?[+−-]?\d+|[²³])?"
@@ -782,6 +1930,42 @@ def has_suspicious_physics_translation(source: str, target: str) -> bool:
     quantum state populations. The omitted quantity check uses a complete noun
     phrase and accepts the common Chinese variants, without prescribing syntax.
     """
+    if "when the second" in source and re.search(
+        r"\{v\d+\}位于\{v\d+\}当第二个\{v\d+\}脉冲施加时", target
+    ):
+        return True
+    if re.search(
+        r"exponentially suppressed as\s+\{v\d+\}\s+by increas-?\s*ing code distance",
+        source,
+    ) and re.search(r"指数级抑制[，,]\s*\{v\d+\}通过增加(?:编码距离|码距)", target):
+        return True
+    if re.search(r"\bflux\s+qubits?\b", source, re.I) and "磁通量比特" in target:
+        return True
+    if (
+        re.search(r"\bplane[- ]breaking\s+packaging\b", source, re.I)
+        and re.search(r"\b(?:qubits?|circuits?|interconnects?)\b", source, re.I)
+        and re.search(r"平面破坏|破坏平面|平面断裂", target)
+    ):
+        return True
+    if (
+        re.search(r"\bboss\s+extruders?\b", source, re.I)
+        and re.search(
+            r"\b(?:align\w*|screws?|dowels?|spacers?|assembly|interposers?|"
+            r"packag\w*|thermaliz\w*|mounted|attached|against)\b",
+            source,
+            re.I,
+        )
+        and re.search(r"凸台挤出[机器]", target)
+    ):
+        return True
+    if re.search(
+        r"\b(?:qubit|resonator|cavity)\s+Q(?:['’ʼ]|\{v\d+\})?s\b", source, re.I
+    ) and re.search(r"(?:量子比特|谐振器|谐振腔|腔)(?:的)?数(?:量|目|为|达|在|从)", target):
+        return True
+    if re.search(
+        r"\bman\.?\s*\(step\s+\d+\)\s*(?:\+|\{v\d+\})\s*auto\b", source, re.I
+    ) and re.search(r"男性|男子|男人|人类", target):
+        return True
     for area in re.finditer(r"\barea\s+(\{v\d+\})\s+of\b", source, re.I):
         if re.search(r"\bplott?\w*\b", source, re.I) and re.search(
             r"(?:函数|橫坐標|横坐标)\s*" + re.escape(area[1]), target
@@ -814,10 +1998,19 @@ def has_suspicious_physics_translation(source: str, target: str) -> bool:
         return True
     shift_citation = re.search(r"\bAC[- ]stark shift\s*(\{v\d+\})", source, re.I)
     if shift_citation:
-        shift = re.search(
-            r"(?:Stark|斯塔克)[^。！？；]{0,12}?(?:频移|頻移|位移)", target, re.I
-        )
         citation = target.find(shift_citation[1])
+        # A multipart figure can discuss the shift in its heading and
+        # again in several panels. Match the same mention as the source
+        # before checking whether a sentence boundary separated the label.
+        preceding = len(
+            re.findall(r"\bAC[- ]stark shift\b", source[: shift_citation.start()], re.I)
+        )
+        shifts = list(
+            re.finditer(
+                r"(?:Stark|斯塔克)[^。！？；]{0,12}?(?:频移|頻移|位移)", target, re.I
+            )
+        )
+        shift = shifts[min(preceding, len(shifts) - 1)] if shifts else None
         if (
             shift
             and citation > shift.end()
@@ -1295,7 +2488,9 @@ def has_omitted_scientific_content(source: str, target: str) -> bool:
         )
         if not negated and zero_result is None:
             return True
-    if re.search(r"…|⋯|\.{3}", target) and not re.search(r"…|⋯|\.{3}", source):
+    if re.search(r"…|⋯|\.{3}", target) and not re.search(
+        r"…|⋯|\.{3}|\.[ \t]+\.[ \t]+\.", source
+    ):
         return True
     # A displayed function follows this source fragment. Ending the Chinese
     # lead-in with "次梯度的" would instead make that function modify the
@@ -1314,10 +2509,24 @@ def has_omitted_scientific_content(source: str, target: str) -> bool:
         re.I,
     ):
         return True
+    # In a benefits statement, an active Chinese verb can express the
+    # same relationship as "benefits can be derived from". Leave other
+    # derivations in the paragraph subject to the normal verb check.
+    if re.search(
+        r"(?:带来|产生|提供|具有|帶來|帶給).{0,9}(?:益处|裨益|好处|效益|收益|益處|好處)",
+        target,
+    ):
+        source = re.sub(
+            r"\bbenefits?\s+can\s+be\s+(?:obtained|derived)\s+from\b",
+            " ",
+            source,
+            count=1,
+            flags=re.I,
+        )
     concepts = (
         (
             r"\bcan\s+be\s+(?:extracted|obtained|derived)\s+from\b",
-            r"提取|抽取|获取|獲取|得到|获得|獲得|导出|導出|求得|求出|确定|確定|推算|计算|計算|反推",
+            r"提取|抽取|获取|獲取|得到|得出|获得|獲得|导出|導出|推导|推導|推得|派生|求得|求出|确定|確定|推算|计算|計算|反推",
         ),
         (r"\bdenominator\b", r"分母|除数|除數"),
         (
@@ -1375,6 +2584,9 @@ _SOFTWARE_PRODUCT_SUFFIXES = (
 )
 _SOURCE_CROSS_REFERENCE_IDENTIFIER = (
     r"\{\{v\d+\}\}|\{v\d+\}|"
+    # Supplement chapters can repeat a dotted number on either side of
+    # an uppercase component. Never accept only the leading chapter number.
+    r"\d{1,3}\.(?-i:[A-Z]{1,4})\.\d+(?:\.\d+)*|"
     r"(?:[A-Za-z]\.)?[A-Za-z]?\d+(?:\.\d+)*"
     # PDF extraction can separate a panel letter from its figure number.
     # Require punctuation/end after a spaced bare letter, so the article in
@@ -1657,6 +2869,11 @@ def normalize_cjk_structural_repetitions(text: str) -> str:
         lambda match: match.group("cue") + "式",
         normalized,
     )
+    normalized = re.sub(
+        r"((?:工作|研究|论文|文章|实验|分析)中\s*\[\d+(?:[,，–-]\s*\d+)*\])\s*中(?=[，,。])",
+        r"\1",
+        normalized,
+    )
     return _DUPLICATE_ATTRIBUTE_PARTICLE_RE.sub("的", normalized)
 
 
@@ -1724,6 +2941,63 @@ def normalize_scientific_cross_reference_placement(
     """
 
     masked_source = _mask_cross_reference_opaque_text(source)
+    # A solver identifier after the name of a differential equation is
+    # explanatory text. The method and its visible pair of delimiters must
+    # stay with the equation name, but it is not an equation number.
+    for method in re.finditer(
+        r"\bmaster\s+(?P<label>equation)\s*\(\s*(?P<token>\{v\d+\})\s*\)",
+        masked_source,
+        re.I,
+    ):
+        if (
+            re.search(
+                r"\b(?:solvers?|keyword argument|functions?)\b", masked_source, re.I
+            )
+            and source.count(method["token"]) == target.count(method["token"]) == 1
+            and re.search(
+                r"主方程\s*[（(]\s*" + re.escape(method["token"]) + r"\s*[）)]",
+                target,
+            )
+        ):
+            left, right = method.span("label")
+            masked_source = (
+                masked_source[:left] + " " * (right - left) + masked_source[right:]
+            )
+    # In "using the first frame as reference [n]" the frame is the
+    # reference. The bracketed citation still has to survive, even when
+    # Chinese puts the alignment or correction verb before the citation.
+    for match in re.finditer(
+        r"\b(?:using|used|taking|took|with)\s+[^.;?!\[\]\r\n]{2,110}?"
+        r"\bas (?:the |a )?(?P<label>reference)\s*\[(?P<id>\d{1,4})\]",
+        masked_source,
+        re.I,
+    ):
+        number = match["id"]
+        citation = rf"\[\s*{number}\s*\]"
+        if len(re.findall(citation, masked_source)) == 1 and re.search(
+            r"(?:为|作|作为)(?:参考|参照|基准)(?!文献)[^。！？；\[\]［］]{0,36}"
+            + citation,
+            unicodedata.normalize("NFKC", target),
+        ):
+            left, right = match.span("label")
+            masked_source = (
+                masked_source[:left] + " " * (right - left) + masked_source[right:]
+            )
+    # A year in the title of a manual can immediately follow the noun
+    # "reference". It is still required in the translation, but need not
+    # follow the Chinese label for a numbered bibliographic citation.
+    for edition in re.finditer(
+        r"\b(?:technical|programming|software|user|language) (?P<label>reference)"
+        r"\s+(?P<year>(?:19|20)\d{2})\s+(?:update|release|revision|edition)\b",
+        masked_source,
+        re.I,
+    ):
+        if not re.search(r"(?<!\d)" + edition["year"] + r"(?!\d)", target):
+            return None
+        left, right = edition.span("label")
+        masked_source = (
+            masked_source[:left] + " " * (right - left) + masked_source[right:]
+        )
     # In an explicit compound analogue/activity comparison, "reference 3"
     # means the reference compound, not publication number 3. Validate its
     # chemical role and number separately, then leave it out of bibliography
@@ -1996,11 +3270,25 @@ def _source_reference_groups(
             if _FORMULA_PLACEHOLDER_RE.match(source, item.end("identifier")):
                 break
             raw_separator = separator.group("separator").strip().casefold()
-            relation = (
-                "range"
-                if raw_separator in {"-", "–", "—", "to"}
-                else "or" if raw_separator.endswith("or") else "list"
-            )
+            # "Comparing Figs. 3(a) and 3(b) to Figs. 3(c) and
+            # 3(d)" compares two sets of panels. Keep both ordered
+            # lists, but do not require a range between the sets.
+            if (
+                raw_separator == "to"
+                and labelled is not None
+                and re.search(
+                    r"\bcompar(?:e|es|ing|ed)\s*$",
+                    source[max(0, first.start() - 32) : first.start()],
+                    re.I,
+                )
+            ):
+                relation = "comparison"
+            else:
+                relation = (
+                    "range"
+                    if raw_separator in {"-", "–", "—", "to"}
+                    else "or" if raw_separator.endswith("or") else "list"
+                )
             identifiers.append(item.group("identifier"))
             separators.append(relation)
             cursor = item.end()
@@ -2027,6 +3315,7 @@ def _target_reference_group_pattern(
         "list": r"(?:[,，、]\s*(?:(?:以及|和|及|与|(?i:and))\s*)?|以及|和|及|与|&|(?i:and))",
         "or": r"(?:[,，、]\s*)?(?:或者|或|(?i:or))",
         "range": r"(?:[-–—~～]|至|到|(?i:to))",
+        "comparison": r"(?:与|和|同|跟|及|、|(?i:to|with))",
     }
     bare = [
         _reference_identifier_body_pattern(identifier)
@@ -2508,6 +3797,11 @@ _NAMED_ORGANIZATION = re.compile(
     r"(?=\s*[(（](?P<acronym>[A-Z][A-Z0-9-]{1,15})\b)"
 )
 _INITIALS = re.compile(r"(?<![A-Za-z])[A-ZÀ-Þ]\.(?:-?[A-ZÀ-Þ]{1,3}\.){1,3}")
+_ACKNOWLEDGED_PERSON = re.compile(
+    r"(?<![A-Za-z])(?:[A-ZÀ-Þ]\.\s*-?\s*){1,4}"
+    r"(?:(?:de|del|van|von|der)\s+){0,3}"
+    r"[A-ZÀ-Þ](?:[a-zA-ZÀ-ÖØ-öø-ÿ'’\-]|\{v\d+\}){1,50}"
+)
 _FUNDER_NAME = re.compile(
     r"\b(?:[A-Z][A-Za-z'-]*\s+)(?:(?:[A-Z][A-Za-z'-]*|and|of|for)\s+){1,9}"
     r"(?:Foundation|Society|Center|Centre|Initiative|Fellowship|Institute)\b"
@@ -2543,10 +3837,104 @@ def _mask_named_organizations(source: str, target: str) -> tuple[str, str]:
     return source, target
 
 
+_CITATION_SURNAME = r"(?:(?:van|de|von|der)\s+){0,2}[A-ZÀ-Þ][\w’'-]{1,41}"
+_CITED_YEAR = r"(?:18|19|20)\d\d[a-z]?"
+_DATED_CITATION_LIST = re.compile(
+    rf"{_CITATION_SURNAME}(?:\s+(?:et al\.|and {_CITATION_SURNAME}))?"
+    rf",\s*{_CITED_YEAR}(?:,\s*(?:{_CITED_YEAR}|[a-z])){{0,12}}"
+)
+
+
+def _mask_shared_dated_citations(source, target):
+    """Exclude unchanged multi-author parenthetical citations from prose checks."""
+    if ";" not in source or not re.search(r"[\u3400-\u9fff]", target):
+        return source, target
+    for match in re.finditer(r"\(([^()]{24,1440})\)", source):
+        citations = [part.strip() for part in match[1].split(";")]
+        if len(citations) < 2 or not all(
+            _DATED_CITATION_LIST.fullmatch(p) for p in citations
+        ):
+            continue
+        # Chinese typography often widens the separating semicolons
+        # without changing the names, spelling or order of the years.
+        comparable = target.translate(str.maketrans("；，", ";,"))
+        pattern = re.compile(
+            r"\s*;\s*".join(
+                r"\s*,\s*".join(re.escape(field.strip()) for field in part.split(","))
+                for part in citations
+            )
+        )
+        found = list(pattern.finditer(comparable))
+        if source.count(match[1]) == 1 and len(found) == 1:
+            begin, end = found[0].span()
+            source = source.replace(match[1], " ")
+            target = target[:begin] + " " + target[end:]
+    return source, target
+
+
 def has_suspicious_english_residue(source: str, target: str) -> bool:
     """Return whether translated prose conservatively looks left in English."""
 
+    # A model can splice letters from an unrelated script into a Chinese
+    # word. They can also render as missing glyphs in the target PDF.
+    # Keep text actually present in the input, Greek notation, and isolated
+    # symbols. Apply the same check when reading a cached response.
+    for item in re.finditer(
+        r"[\u0400-\u052f\u0600-\u06ff\u0900-\u0dff\u0e00-\u0eff]{2,}",
+        target,
+    ):
+        if (
+            item[0] not in source
+            and sum(ch.isalpha() for ch in item[0]) >= 2
+            and any(
+                0 <= i < len(target) and _is_cjk_ideograph(target[i])
+                for i in (item.start() - 1, item.end())
+            )
+        ):
+            return True
+    if re.search(r"\b(?:thanks?|acknowledg\w*)\b", source, re.I) and re.search(
+        r"[\u3400-\u9fff]", target
+    ):
+        # Initials like A. and I. and parts of an accented name (Do{v0}...)
+        # can look like grammatical words. Match the people first, then
+        # check the surrounding prose, including the reason for the thanks.
+        # Do not combine isolated capitalized phrases from later sentences
+        # (e.g. a government disclaimer) into an apparent name list.
+        groups = []
+        for match in _ACKNOWLEDGED_PERSON.finditer(source):
+            if not groups or not re.fullmatch(
+                r"\s*(?:[,;]\s*(?:and\s+)?|and|&)\s*",
+                source[groups[-1][-1].end() : match.start()],
+            ):
+                groups.append([])
+            groups[-1].append(match)
+        people = [
+            re.sub(r"\s+", "", m[0])
+            for group in groups
+            if len(group) >= 3
+            for m in group
+        ]
+        if people:
+            names = set(people)
+
+            def normalized(m):
+                return re.sub(r"\s+", "", m[0])
+
+            observed = [
+                normalized(m)
+                for m in _ACKNOWLEDGED_PERSON.finditer(target)
+                if normalized(m) in names
+            ]
+            if observed != people:
+                return True
+
+            def mask(m):
+                return " " if normalized(m) in names else m[0]
+
+            source = _ACKNOWLEDGED_PERSON.sub(mask, source)
+            target = _ACKNOWLEDGED_PERSON.sub(mask, target)
     source, target = _mask_named_organizations(source, target)
+    source, target = _mask_shared_dated_citations(source, target)
     clean_source = _strip_non_prose(source)
     clean_target = _strip_non_prose(target)
     source_words = _english_words(clean_source)
@@ -2695,6 +4083,82 @@ def has_unchanged_translatable_english(
     return not _is_preserved_english_identifier(clean_source)
 
 
+_TITLE_UNIT_ALIASES = {
+    # Include the denominator before the bare power units. Otherwise
+    # "qubit" looks like residual prose and a lost denominator goes unseen.
+    **{
+        unit: unit
+        for unit in (
+            "GS/s",
+            "MS/s",
+            "kS/s",
+            "mW/qubit",
+            "μW/qubit",
+            "nW/qubit",
+            "pW/qubit",
+            "mW/channel",
+            "μW/channel",
+            "nW/channel",
+            "pW/channel",
+        )
+    },
+    "µW/qubit": "μW/qubit",
+    "µW/channel": "μW/channel",
+    "千赫兹": "kHz",
+    "兆赫兹": "MHz",
+    "吉赫兹": "GHz",
+    "太赫兹": "THz",
+    "千赫": "kHz",
+    "兆赫": "MHz",
+    "吉赫": "GHz",
+    "太赫": "THz",
+    "纳米": "nm",
+    "微米": "μm",
+    "µm": "μm",
+    "毫瓦": "mW",
+    "微瓦": "μW",
+    "µW": "μW",
+    "纳瓦": "nW",
+}
+_TITLE_VALUE_UNIT = re.compile(
+    r"(?<![A-Za-z0-9.])(?P<low>\d+(?:\.\d+)?)"
+    r"(?:\s*(?:[-‐‑–—−~～至到]|-?to-?)\s*(?P<high>\d+(?:\.\d+)?))?"
+    r"\s*[-‐‑]?\s*(?P<unit>"
+    + "|".join(dict.fromkeys([*_TITLE_UNIT_ALIASES, *_TITLE_UNIT_ALIASES.values()]))
+    + r")(?![A-Za-z])"
+)
+
+
+def _title_measurements(text: str) -> Counter:
+    """Keep values bound to case-sensitive units, even if clauses move."""
+    return Counter(
+        (
+            Decimal(match["low"]),
+            Decimal(match["high"]) if match["high"] else None,
+            _TITLE_UNIT_ALIASES.get(match["unit"], match["unit"]),
+        )
+        for match in _TITLE_VALUE_UNIT.finditer(text)
+    )
+
+
+def _canonical_power_denominators(text: str) -> str:
+    """Canonicalize Chinese per-device units locally, retaining each value."""
+    units = r"(?:m|µ|μ|n|p)W"
+    denominators = {"量子比特": "qubit", "通道": "channel"}
+    for chinese, latin in denominators.items():
+        text = re.sub(
+            rf"(?<=\d)(\s*{units})\s*[/／]\s*{chinese}",
+            rf"\1/{latin}",
+            text,
+        )
+        text = re.sub(
+            rf"每个?{chinese}\s*(\d+(?:\.\d+)?\s*{units})(?![A-Za-z/])",
+            rf" \1/{latin}",
+            text,
+        )
+    return text
+
+
 def has_suspicious_reference_title_residue(source: str, target: str) -> bool:
     """Apply a stricter complete-or-preserve gate to a cited work title.
 
@@ -2704,6 +4168,40 @@ def has_suspicious_reference_title_residue(source: str, target: str) -> bool:
     names and short technical terms below that threshold remain conservative.
     """
 
+    # An isolated role in a reference sometimes comes back twice, first
+    # as a noun and then inside its agent form. Re-request the full title
+    # instead of editing a possible repetition in the source.
+    if re.search(r"(贡献|貢獻|参与|參與|志愿|志願)\1者", target):
+        if (
+            len(
+                re.findall(
+                    r"\b(?:contribut\w+|particip\w+|volunteer\w*)\b", source, re.I
+                )
+            )
+            == 1
+        ):
+            return True
+    # A new lower-case English clause can evade an overlap-only check when
+    # none of its content words appear in the cited title.
+    if re.search(r"[\u3400-\u9fff]", target):
+        for phrase in re.finditer(
+            r"(?<![A-Za-z])(?:[a-z]{2,}\s+){4,}[a-z]{2,}(?![A-Za-z])", target
+        ):
+            if re.search(
+                r"\b(?:of|by|at|in|on|from|and|with|the|for)\b", phrase[0]
+            ) and " ".join(phrase[0].split()) not in " ".join(source.lower().split()):
+                return True
+    # Adjacent unit symbols in the English token stream (GHz, mW, ...)
+    # can look like an untranslated phrase. Only mask verified pairs.
+    if re.search(r"[\u3400-\u9fff]", target):
+        measurements = _title_measurements(source)
+        if measurements:
+            if re.search(r"W/(?:qubit|channel)\b", source):
+                target = _canonical_power_denominators(target)
+            if measurements != _title_measurements(target):
+                return True
+            source = _TITLE_VALUE_UNIT.sub(" ", source)
+            target = _TITLE_VALUE_UNIT.sub(" ", target)
     source, target = mask_title_identifiers(source, target)
     if has_unchanged_translatable_english(
         source,
@@ -2770,6 +4268,14 @@ def has_suspicious_reference_title_residue(source: str, target: str) -> bool:
         named_entity = (
             all(word[:1].isupper() for word in source_clause)
             and any(word.isupper() for word in source_clause)
+            # Title case alone does not make a device and its trailing
+            # predicate a proper name (e.g. "CMOS Circuit Fabricated in").
+            and not (
+                block.a + block.size < len(source_words)
+                and source_words[block.a + block.size]
+                in {"in", "on", "by", "for", "with"}
+                and re.fullmatch(r"[A-Z][a-z]{3,}(?:ed|ing)", source_clause[-1])
+            )
             and not _has_function_words(
                 tuple(word.casefold() for word in source_clause),
                 1,
@@ -2781,7 +4287,18 @@ def has_suspicious_reference_title_residue(source: str, target: str) -> bool:
         ) and source_clause == tuple(
             match.group(0) for match in target_matches[block.b : block.b + block.size]
         )
-        if not (named_entity or scientific_acronyms):
+        # Janus is a descriptor in the conventional material name. Require
+        # a real multi-element formula and preserve its case and spelling.
+        named_material = (
+            len(source_clause) == 2
+            and source_clause[0] == "Janus"
+            and len(chemical_formula_elements(source_clause[1])) >= 3
+            and source_clause
+            == tuple(
+                match[0] for match in target_matches[block.b : block.b + block.size]
+            )
+        )
+        if not (named_entity or scientific_acronyms or named_material):
             return True
     return False
 

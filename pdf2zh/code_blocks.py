@@ -42,6 +42,185 @@ def _multiline_call(text: str) -> bool:
     )
 
 
+def _structured_listing(text: str) -> bool:
+    """Certify a complete import, guarded block, call or configuration.
+
+    Use normalized quotes and line breaks for parsing only. All source glyphs
+    and indentation stay in the PDF. No code from the document is executed.
+    """
+    if len(text) > 12000:
+        return False
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not 2 <= len(lines) <= 200:
+        return False
+    normalized = "\n".join(lines).translate(str.maketrans("“”‘’", "\"\"''"))
+    if re.fullmatch(r"[A-Z][A-Z0-9_]{2,}:", lines[0]):
+        config = [
+            value
+            for value in normalized.splitlines()
+            if not value.startswith("#") and not re.fullmatch(r"\.{3,4}", value)
+        ]
+        return (
+            len(config) >= 4
+            and sum("_" in line.split(":")[0] for line in config) >= 2
+            and all(
+                re.fullmatch(
+                    r"""[A-Za-z_][A-Za-z_0-9]*:\s*(?:"[^"]*"|'[^']*'|true|false|null|[-+\d.]+)?(?:\s*#.*)?""",
+                    item,
+                    re.I,
+                )
+                for item in config
+            )
+        )
+    if not re.match(
+        r"^(?:from\s+[\w.]+|import\s+[\w.]+|if\s+__name__\s*==|\w+\s*=\s*\n)",
+        normalized,
+    ):
+        return False
+    normalized = re.sub(r"(?m)^(from [\w.]+)\n(import )", r"\1 \2", normalized)
+    normalized = re.sub(r"^(\w+\s*=)\n(?=\w+\.\w+\()", r"\1 ", normalized)
+    guarded = re.match(r"""^if\s+__name__\s*==\s*["']__main__["']:\n""", normalized)
+    if guarded:
+        normalized = normalized.replace("\n", "\n    ")
+    try:
+        body = ast.parse(normalized).body
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    if len(body) >= 2 and all(
+        isinstance(n, (ast.Import, ast.ImportFrom)) for n in body
+    ):
+        return True
+    if len(body) != 1:
+        return False
+    if guarded and isinstance(body[0], ast.If):
+        return len(body[0].body) >= 2 and any(
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+            for n in ast.walk(body[0])
+        )
+    return (
+        isinstance(body[0], ast.Assign)
+        and isinstance(body[0].value, ast.Call)
+        and isinstance(body[0].value.func, ast.Attribute)
+        and len(body[0].value.keywords) >= 2
+    )
+
+
+def _r_assignment_listing(text: str) -> bool:
+    """Recognize a complete printed R call without interpreting its contents."""
+    if len(text) > 12000 or "<-" not in text:
+        return False
+    assignment = re.match(
+        r"^\s*[A-Za-z.][\w.]*\s*<-\s*(?:[\w.]+::)?[A-Za-z.][\w.]*\s*\(", text
+    )
+    if not assignment:
+        return False
+    # Ignore close parentheses and comment markers inside quoted strings.
+    # The outer call must be balanced and end at the final token.
+    plain = re.sub(
+        r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|#[^\r\n]*""",
+        lambda m: "" if m[0].startswith("#") else "q",
+        text[assignment.end() :],
+    ).strip()
+    if (
+        re.search(r"""['";{}]""", plain)
+        or len(re.findall(r"(?:^|,)\s*[A-Za-z.][\w.]*\s*=(?!=)", plain)) < 2
+    ):
+        return False
+    depth = 1
+    for i, char in enumerate(plain):
+        depth += int(char == "(") - int(char == ")")
+        if depth <= 0:
+            return depth == 0 and i == len(plain) - 1
+    return False
+
+
+def _r_console_listing(text: str) -> bool:
+    """Match R prompts and continuation prompts in a monospaced block."""
+    if len(text) > 12000 or not text.lstrip().startswith(">"):
+        return False
+    # Some PDF producers put a hanging continuation prompt on a baseline
+    # of its own. Its continuation must still belong to the current call.
+    lines = re.sub(r"(?m)^\s*\+\s*\n[ \t]*", "+ ", text.strip()).splitlines()
+    statements = []
+    for line in lines:
+        line = line.strip()
+        if line.startswith("> "):
+            statements.append(line[2:].strip())
+        elif line.startswith("+ ") and statements:
+            statements[-1] += " " + line[2:].strip()
+        elif (
+            statements
+            and (
+                statements[-1].endswith("<-")
+                or (statements[-1].endswith(",") and re.match(r"[\w.]+\s*=", line))
+            )
+            and re.search(r"\w\s*\(|[\w.]+\s*=", line)
+        ):
+            statements[-1] += " " + line
+        else:
+            return False
+    name = r"[A-Za-z.][\w.]*"
+    assignment = re.compile(rf"^{name}(?:\[[^\]]+\])?\s*<-\s*\S")
+    call = re.compile(rf"^{name}(?:::{name})?\s*\(.*\)\s*$")
+    for statement in statements:
+        if not (
+            assignment.match(statement)
+            or call.fullmatch(statement)
+            or re.fullmatch(r"for\s*\(.+\bin\b.+\)\s*\{.*<-.*\}", statement)
+        ):
+            return False
+    return any(assignment.match(s) for s in statements) or all(
+        re.match(r"^(?:plot|summary|print|data|library|head|str)\s*\(", s)
+        for s in statements
+    )
+
+
+def _r_numeric_output(text: str) -> bool:
+    """Match numbered numeric output adjacent to a proven console example."""
+    if len(text) > 12000:
+        return False
+    number = r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?"
+    if re.fullmatch(rf"\s*\[1\](?:\s+{number}){{2,80}}\s*", text):
+        return True
+    header, *rows = re.split(r"\[(\d+),\]", text)
+    names = header.split()
+    if (
+        len(rows) < 4
+        or not 2 <= len(names) <= 20
+        or not all(re.fullmatch(r"[A-Za-z][\w.]*", n) for n in names)
+    ):
+        return False
+    for i in range(0, len(rows), 2):
+        values = rows[i + 1].split()
+        if (
+            rows[i] != str(1 + i // 2)
+            or len(values) != len(names)
+            or not all(re.fullmatch(number, s) for s in values)
+        ):
+            return False
+    return True
+
+
+def _wrapped_schema_fields(header: str, data: str) -> bool:
+    """Recognize literal column keys split mid-identifier across two rows."""
+    if len(header) > 768 or header.count("-\n") < 3:
+        return False
+    fields = header.replace("-\n", "").split()
+    if not (
+        4 <= len(fields) <= 24
+        and all(re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{2,52}", f) for f in fields)
+        and any(re.fullmatch(r"[A-Z][A-Z0-9]+_[A-Z0-9_]+", f) for f in fields)
+        and sum(bool(re.search(r"[a-z][A-Z]", f)) for f in fields) >= 3
+    ):
+        return False
+    rows = data[:2048].split()[: 2 * len(fields)]
+    return (
+        len(rows) == 2 * len(fields)
+        and all(re.fullmatch(r"[A-Z]{2,8}|[+-]?\d+(?:\.\d+)?", v) for v in rows)
+        and sum(bool(re.search(r"\d", v)) for v in rows) >= len(fields)
+    )
+
+
 def source_listing_rects(page):
     """Protect validated calls including a possible continuation across columns."""
     if page.rotation:
@@ -49,8 +228,38 @@ def source_listing_rects(page):
     blocks = page.get_text("blocks", flags=0)
     found = []
     height = page.rect.height
+    if any(block[4].lstrip().startswith("> ") or "<-" in block[4] for block in blocks):
+        previous = None
+        for block in page.get_text("dict", flags=0)["blocks"]:
+            lines = block.get("lines", ())
+            if not lines or not all(
+                row.get("dir", (1, 0)) == (1, 0)
+                and all(_CODE_FONT_RE.search(s.get("font", "")) for s in row["spans"])
+                for row in lines
+            ):
+                previous = None
+                continue
+            text = "\n".join("".join(s["text"] for s in row["spans"]) for row in lines)
+            x0, top, x1, bottom = block["bbox"]
+            console = _r_console_listing(text) or _r_assignment_listing(text)
+            if console or (
+                previous is not None
+                and -1 <= top - previous <= 35
+                and _r_numeric_output(text)
+            ):
+                found.append((x0, height - bottom, x1, height - top))
+            previous = bottom if console else None
     for i, block in enumerate(blocks):
         text = block[4]
+        if _structured_listing(text) or (
+            i + 1 < len(blocks)
+            and -1 <= blocks[i + 1][1] - block[3] <= 24
+            and abs(blocks[i + 1][0] - block[0]) < 2
+            and _wrapped_schema_fields(text, blocks[i + 1][4])
+        ):
+            x0, top, x1, bottom = block[:4]
+            found.append((x0, height - bottom, x1, height - top))
+            continue
         if "=" not in text or "(" not in text or "." not in text:
             continue
         count = 1

@@ -59,7 +59,9 @@ An account with tighter rate limits may work better with lower concurrency.
 
 WHAT IS INCLUDED
 - The Windows desktop shell and command-line/browser launchers.
-- Official stable Codex CLI 0.177.4, Node.js 24.19.0, and locked browser bridge packages.
+- Codex model IDs include gpt-6-luna, gpt-6.2-sol, gpt-6.3-astra and gpt-6.1-terra.
+  Select reasoning effort separately. Availability depends on your account.
+- Official stable Codex CLI 0.180.0, Node.js 24.19.0, and locked browser bridge packages.
 - Python and pinned dependencies, plus offline layout/OCR/font assets.
 - Source references and third-party license notices.
 No account, allowance, API key, credentials, or personal documents are bundled.

@@ -20,6 +20,10 @@ from pdf2zh.translation_policy import is_quantum_gate_label
         "SWAP^(1/4)",
         "SWAP^{1/4}",
         " fSim ",
+        "CPHASE ({v6})",
+        "CPhase(π/2)",
+        "Rz(−π/4)",
+        "fSim({v12}, {v13})",
     ],
 )
 def test_standalone_standard_gate_identifiers_are_preserved(text):
@@ -44,6 +48,10 @@ def test_standalone_standard_gate_identifiers_are_preserved(text):
         "SWAP{x}",
         "",
         "CV.",
+        "CPHASE (adiabatic)",
+        "CPhase (π/0)",
+        "CPHASE ({v6}) is calibrated",
+        "The CPHASE ({v1})",
     ],
 )
 def test_prose_and_unknown_math_suffixes_still_need_translation(text):

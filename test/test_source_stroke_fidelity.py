@@ -81,6 +81,29 @@ def square(page, *, missing=False, mismatch=False):
 
 
 class SourceStrokeFidelityTests(unittest.TestCase):
+
+    def test_inline_stencil_requires_a_numerator_and_visible_ink(self):
+        for mode in ("fraction", "unrelated", "blank", "figure"):
+            with self.subTest(mode=mode), fitz.open() as doc:
+                page = doc.new_page(width=240, height=200)
+                page.insert_text(
+                    (42 if mode != "unrelated" else 104, 70), "1", fontsize=10
+                )
+                xref = page.get_contents()[0]
+                stencil = b"\x80" if mode == "blank" else b"\x00"
+                doc.update_stream(
+                    xref,
+                    doc.xref_stream(xref)
+                    + b"\nq 10 0 0 -0.5 40 126 cm\nBI\n/IM true\n/W 1\n/H 1\n/BPC 1\nID "
+                    + stencil
+                    + b"\nEI Q\n",
+                )
+                converter = extract_strokes(
+                    doc, layout=np.full((200, 240), 0 if mode == "figure" else 2)
+                )
+                self.assertEqual(len(converter.extracted), int(mode == "fraction"))
+                self.assertEqual(b"BI " in page.read_contents(), mode != "fraction")
+
     def test_one_pixel_fraction_stencil_moves_only_inside_text_regions(self):
         for mode in ("fraction", "blank", "figure", "thick", "white"):
             with self.subTest(mode=mode), fitz.open() as doc:

@@ -14,7 +14,7 @@ from pdf2zh.converter import PDFConverterEx, TranslateConverter
 from pdf2zh.pdfinterp import PDFPageInterpreterEx
 
 
-def render_with_fixture_translation(document, translate):
+def render_with_fixture_translation(document, translate, *, scientific=False):
     page = document[0]
     noto = fitz.Font("cjk")
     page.insert_font(fontname="noto", fontbuffer=noto.buffer)
@@ -22,7 +22,10 @@ def render_with_fixture_translation(document, translate):
     manager = PDFResourceManager()
     converter = TranslateConverter.__new__(TranslateConverter)
     PDFConverterEx.__init__(converter, manager)
-    converter.translator = SimpleNamespace(name="fixture", lang_out="zh")
+    converter.translator = SimpleNamespace(
+        name="fixture", lang_out="zh", scientific_translation=scientific
+    )
+    converter._reading_flow_enabled = lambda: False
     converter.vfont = converter.vchar = ""
     converter.noto_name, converter.noto = "noto", noto
     converter.layout = {0: np.full((int(page.rect.height), int(page.rect.width)), 2)}
@@ -48,7 +51,9 @@ def render_with_fixture_translation(document, translate):
     document[0].set_contents(source_page.page_xref)
     interpreter.process_page(source_page)
     for xref, operations in patches.items():
-        document.update_stream(xref, operations.encode())
+        document.update_stream(
+            xref, converter.resolve_uri_underline_markers(operations).encode()
+        )
     return seen
 
 

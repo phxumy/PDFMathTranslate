@@ -44,6 +44,21 @@ def test_single_orcid_or_prose_mentions_do_not_preserve_body_text():
         assert not orcid_list_chars(page)
 
 
+def test_single_author_orcid_requires_own_heading_and_full_row():
+    link = "https://orcid.org/0000-0001-9560-9932"
+    for name, keep in (
+        ("Alice A Smith", True),
+        ("This study uses", False),
+        ("See", False),
+    ):
+        _, page = page_with_lines(
+            ["ORCID iDs", f"{name} {link}", "References"], fontname="Times-Roman"
+        )
+        selected = orcid_list_chars(page)
+        assert bool(selected) is keep
+        assert not any(ch.get_text() == "f" for ch in selected)
+
+
 def test_extended_latin_characters_use_unicode_fallback_not_glyph_zero():
     converter, page = page_with_lines(["Author names"], fontname="Times-Roman")
     converter.noto = SimpleNamespace(has_glyph=lambda codepoint: 0)

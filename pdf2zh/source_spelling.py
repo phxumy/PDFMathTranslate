@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass
 from typing import Iterable
 
@@ -114,6 +115,16 @@ class SourceSpellingIndex:
     contexts: frozenset[tuple[str, str]] = frozenset()
     hyphenated_words: frozenset[str] = frozenset()
     cited_identifiers: frozenset[tuple[str, str]] = frozenset()
+    compound_names: frozenset[str] = frozenset()
+    binomial_names: frozenset[str] = frozenset()
+    book_review: bool = False
+    ordinary_words: frozenset[str] = frozenset()
+
+    def clarify_role(self, text: str) -> str:
+        """Disambiguate a standalone reviewer credit in a published book review."""
+        if self.book_review:
+            return re.sub(r"^(\s*)Reviewer(?=\s*:)", r"\1Book reviewer", text)
+        return text
 
     def identifies_quoted_product(self, entry: str) -> bool:
         """A one-word title needs the same citation and a branded spelling."""
@@ -126,15 +137,55 @@ class SourceSpellingIndex:
 
     @classmethod
     def from_lines(
-        cls, lines: Iterable[str], *, affiliation_names: Iterable[str] = ()
+        cls,
+        lines: Iterable[str],
+        *,
+        affiliation_names: Iterable[str] = (),
+        isolated_pairs: Iterable[str] = (),
     ) -> SourceSpellingIndex:
         """Index veto spellings; names need separate byline geometry evidence."""
 
         contexts = set()
         hyphenated_words = set()
         identifiers = set()
+        compounds = set()
+        named_taxa = set()
+        field_guide_taxa = set()
+        recent = ""
+        ordinary = set()
+        review_heading = book_identifier = reviewer_label = False
         for line in lines:
             line = unicodedata.normalize("NFC", line)
+            # A field-guide database entry can use sentence case for the
+            # Latin genus. Only recognize a two-word name in a versioned,
+            # edited ornithology citation with a publication year.
+            recent = (recent + " " + line.strip())[-520:]
+            if re.search(r"ornithology;\s*(?:19|20)\d\d", recent, re.I):
+                for hit in re.finditer(
+                    r"\.\s+[A-Z][a-zA-Z'-]+(?:\s+[a-zA-Z'-]+){1,5}\s+"
+                    r"\(([A-Za-z][a-z]{3,24} [a-z]{3,24})\),\s+version\s+\d+\.\d+\.\s+"
+                    r"In:\s+[^;\d]{1,52}\beditor\.\s+[^;]{3,162}\bornithology;\s*(?:19|20)\d\d",
+                    recent,
+                    re.I,
+                ):
+                    if not _GRAMMAR_WORDS.intersection(hit[1].lower().split()):
+                        field_guide_taxa.add(hit[1])
+            ordinary.update(re.findall(r"\b[a-z]{5,32}\b", line))
+            if re.search(r"\bBook Reviews?\b", line) and len(line) <= 110:
+                review_heading = True
+            if re.search(r"\bISBN(?:-1[03])?[: ]+[\d-]{9,20}", line):
+                book_identifier = True
+            if re.match(r"^\s*Reviewer\s*:", line):
+                reviewer_label = True
+            # A capitalized two-word phrase alone is no evidence of a taxon.
+            # Also require a botanical authority or a new-species designation
+            # and independent typographic evidence in this same document.
+            for pair in re.finditer(
+                r"\b([A-Z][a-z]{3,} [a-z]{3,})\s+(?:L\.|Linn\.|sp\. nov\.)(?!\w)",
+                line,
+            ):
+                if not _GRAMMAR_WORDS.intersection(pair[1].lower().split()):
+                    named_taxa.add(pair[1])
             for mention in re.finditer(
                 r"\b([A-Za-z][A-Za-z0-9]{3,})\s*\[(\d+)\]", line
             ):
@@ -147,17 +198,33 @@ class SourceSpellingIndex:
                     hyphen in value for hyphen in _HYPHENS
                 ):
                     hyphenated_words.add(_canonical_hyphenated(value))
+                    parts = re.split(f"[{_HYPHENS}]", value)
+                    if 3 <= len(parts) <= 5 and all(
+                        _proper_component(component) for component in parts
+                    ):
+                        compounds.add(value)
         for name in affiliation_names:
             components = _name_components(unicodedata.normalize("NFC", name))
             for previous, value in zip(components, components[1:]):
                 if _proper_component(previous) and _proper_component(value):
                     contexts.add((previous.casefold(), value.casefold()))
         return cls(
-            frozenset(contexts), frozenset(hyphenated_words), frozenset(identifiers)
+            frozenset(contexts),
+            frozenset(hyphenated_words),
+            frozenset(identifiers),
+            frozenset(compounds),
+            frozenset(
+                pair
+                for pair, count in Counter(isolated_pairs).items()
+                if count >= 2 and pair in named_taxa
+            )
+            | field_guide_taxa,
+            review_heading and book_identifier and reviewer_label,
+            frozenset(ordinary),
         )
 
 
-def _document_blocks(document) -> Iterable[tuple[str, ...]]:
+def _document_blocks(document, isolated_pairs: list[str]) -> Iterable[tuple[str, ...]]:
     for page in document:
         # The index needs text only; decoding embedded images here can add a
         # substantial memory and time cost when indexing scanned documents.
@@ -176,8 +243,15 @@ def _document_blocks(document) -> Iterable[tuple[str, ...]]:
                     continue
                 pieces = []
                 previous = None
-                for span in line.get("spans", ()):
+                spans = line.get("spans", ())
+                for span in spans:
                     value = span.get("text", "")
+                    if (
+                        len(spans) > 1
+                        and re.fullmatch(r"[A-Z][a-z]{3,} [a-z]{3,}", value.strip())
+                        and any(s.get("font") != span.get("font") for s in spans)
+                    ):
+                        isolated_pairs.append(value.strip())
                     # Superscript affiliations end a word, but do not turn an
                     # ordinary identifier such as TANCREDI1 into spelling proof.
                     if span.get("flags", 0) & 1 and value.strip().isdigit():
@@ -236,7 +310,8 @@ def collect_source_spelling(document) -> SourceSpellingIndex:
 
     lines = []
     names = []
-    for block in _document_blocks(document):
+    isolated_pairs = []
+    for block in _document_blocks(document, isolated_pairs):
         lines.extend(block)
         byline_rows = [(line, _affiliation_names(line)) for line in block]
         candidates = [name for _, row_names in byline_rows for name in row_names]
@@ -249,7 +324,42 @@ def collect_source_spelling(document) -> SourceSpellingIndex:
         if not any("," in line and row_names for line, row_names in byline_rows):
             continue
         names.extend(candidates)
-    return SourceSpellingIndex.from_lines(lines, affiliation_names=names)
+    return SourceSpellingIndex.from_lines(
+        lines, affiliation_names=names, isolated_pairs=isolated_pairs
+    )
+
+
+def _restore_compound_names(text, offsets, compounds):
+    """Resolve a collapsed eponym only at a proved discretionary line break."""
+
+    def fold(value):
+        return re.sub(f"[{_HYPHENS} ]", "", value.casefold()).translate(
+            str.maketrans({"ä": "ae", "ü": "ue", "ö": "oe"})
+        )
+
+    for pos in sorted(set(offsets), reverse=True):
+        if pos <= 0 or text[pos - 1 : pos] != "-":
+            continue
+        before = re.search(r"(?<![\w-])[A-ZÀ-Þ][a-zà-öø-ÿ]{7,}-$", text[:pos])
+        after = re.match(
+            r"[ \t]*[a-zà-öø-ÿ]{2,}(?=\s+(?i:interferometry|interference|"
+            r"transitions?|models?|theorems?|inequalit(?:y|ies))\b)",
+            text[pos:],
+        )
+        if not before or not after:
+            continue
+        left, right = before.start(), pos + after.end()
+        key = fold(text[left:right])
+        matches = [word for word in compounds if fold(word) == key]
+        if len(matches) != 1:
+            continue
+        actual = matches[0]
+        text = text[:left] + actual + text[right:]
+        delta = len(actual) - (right - left)
+        offsets = tuple(
+            n + (delta if n >= right else 0) for n in offsets if not left < n < right
+        )
+    return text, offsets
 
 
 def normalize_source_wraps(
@@ -265,6 +375,8 @@ def normalize_source_wraps(
     """
 
     offsets = tuple(break_offsets)
+    if index is not None and offsets and index.compound_names:
+        text, offsets = _restore_compound_names(text, offsets, index.compound_names)
     if index is None or not index.contexts:
         return text, offsets
     removals = []

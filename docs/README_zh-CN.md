@@ -59,7 +59,9 @@
 
 从 `.7.5` 起，OpenAI 服务可读取模型列表、测试当前模型并保存有名称的本地密钥。Windows 密钥由当前用户的 DPAPI 加密。在“模型与服务设置”中可切换密钥、修改名称或手动输入模型 ID。
 
-`.7.8` 发布包内置官方稳定版 **[Codex CLI 0.177.4](https://github.com/openai/codex/releases/tag/rust-v0.177.4)**，无需另装 Python 或 Codex CLI。安装包不包含
+`.7.9` 修复了部分期刊 PDF 中分数线、根号、重音和上下标错位，以及分层绘制的公式漏掉算符的问题。改进双栏跨页衔接、作者单位和参考文献题名的识别，扩展数值、单位、插图和链接的回归检查。详见[版本说明](../packaging/RELEASE_NOTES.md)。
+
+`.7.9` 发布包内置官方稳定版 **[Codex CLI 0.180.0](https://github.com/openai/codex/releases/tag/rust-v0.180.0)**，无需另装 Python 或 Codex CLI。安装包不包含
 账号、套餐或免费额度、登录凭据、API Key、用户论文或翻译缓存。界面只绑定
 `127.0.0.1`，选择云翻译服务后，待翻译文本仍会发送给对应服务商；Codex 后端会使用
 你登录的账户调用 OpenAI/Codex 服务。账户和登录方式以 [OpenAI 官方 Codex CLI 说明](https://developers.openai.com/codex/cli)为准。
@@ -72,13 +74,13 @@
 
 <a id="codex-fields"></a>
 
-### Codex 各字段怎么填（核对日期：2026-10-28）
+### Codex 各字段怎么填（核对日期：2026-12-29）
 
-以下字段行为适用于桌面版 `.5` 至 `.7.4`。模型 ID、所调用的 CLI 版本、登录方式和账户权限共同决定请求能否执行。
+以下为桌面版 `.7.9` 中 Codex 服务的配置。模型 ID、所调用的 CLI 版本、登录方式和账户权限共同决定请求能否执行。
 
 | 字段 | 建议填写 | 留空时的实际行为 |
 | --- | --- | --- |
-| `CODEX_BIN` | `.7.8` 保持默认 `codex` 即使用包内稳定版 CLI `0.177.4`。也可填写其他 `codex.exe` 的完整路径。 | 留空等同于 `codex`，依次查找包内 CLI、`CODEX_CLI_PATH`、`PATH` 和 Codex Desktop。显式路径不存在时直接报错。 |
+| `CODEX_BIN` | `.7.9` 保持默认 `codex` 即使用包内稳定版 CLI `0.180.0`。也可填写其他 `codex.exe` 的完整路径。 | 留空等同于 `codex`，依次查找包内 CLI、`CODEX_CLI_PATH`、`PATH` 和 Codex Desktop。显式路径不存在时直接报错。 |
 | `CODEX_PROFILE` | 一般留空；需要时填写所选 CLI 支持的 profile 名称。 | 不传 `--profile`。内置 CLI 的快速路径还会忽略用户配置和规则；兼容路径的配置解析由所选 CLI 决定。 |
 | `CODEX_MODEL` | 填写下表中的精确 ID，或留空让 CLI 选择。 | 不传 `--model`，不固定到某一个模型。最终取决于所选 CLI、其可用配置和账户；不要据此推断它会跟随桌面应用当前选择的模型。 |
 | `CODEX_REASONING_EFFORT` | 默认 `low`，也可填写所选模型支持的强度。 | 从 `.5` 起，空值明确转换为 `low`，并通过命令行覆盖 CLI/profile 的默认值。旧文档所写的“留空变成 `none`”已不适用。 |
@@ -90,45 +92,24 @@
 
 <a id="codex-models"></a>
 
-### Codex 模型 ID（核对日期：2026-10-28）
+### Codex 模型 ID（核对日期：2026-12-29）
 
-`gpt-6-luna` 是官方有效 ID，包含连字符；不要填写 `gpt6luna`、`luna` 或其他简称。下表列出官方模型，不表示旧安装包内置的 CLI 已能使用每一项。
+在“模型与服务设置”中选择模型，或在 `CODEX_MODEL` 中填写完整 ID。以下内容已对照 [OpenAI 官方模型说明](https://learn.chatgpt.com/docs/models)和内置 Codex CLI 0.180.0 的 `model/list` 返回值核对。
 
-| 官方名称 | `CODEX_MODEL` 精确值 | 说明 |
+| 模型名称 | 精确 ID | 适用场景 |
 | --- | --- | --- |
-| GPT-6 Luna | `gpt-6-luna` | 面向重复、批量任务；可用于翻译。官方支持 `none`、`low`、`medium`、`high`、`xhigh`、`max`，不支持 Ultra。 |
-| GPT-6.1 Sol | `gpt-6.1-sol` | 当前 Sol 型号，适合复杂工作；需当前客户端及账户已开放。 |
-| GPT-6.1 Terra | `gpt-6.1-terra` | 官方新型号；可直接填写精确 ID。2026-10-28 已从本机官方 CLI `0.163.0` 的模型目录读取到此项及 `low`、`medium`、`high`、`xhigh`、`max` 档位；这次为目录查询，未执行 Terra 翻译请求。 |
-| GPT-6 Sol | `gpt-6-sol` | GPT-6 系列的前一款 Sol，按账户可用性选择。 |
-| GPT-6 Astra | `gpt-6-astra` | 适合较难的推理工作；使用 `low` 至 `max`，不要显式填 `none`。 |
-| GPT-5.6 Sol / Terra / Luna | `gpt-5.6-sol` / `gpt-5.6-terra` / `gpt-5.6-luna` | 上一代型号；是否仍可使用，以当前客户端、账户和官方公告为准。 |
+| GPT-6 Luna | `gpt-6-luna` | 批量翻译、重复性信息提取 |
+| GPT-6.2 Sol | `gpt-6.2-sol` | 通用写作和技术文档翻译 |
+| GPT-6.3 Astra | `gpt-6.3-astra` | 需要复杂推理的技术材料 |
+| GPT-6.1 Terra | `gpt-6.1-terra` | 写作、润色和编辑 |
 
-型号与推理强度分别设置：`CODEX_MODEL=gpt-6-luna`、`CODEX_REASONING_EFFORT=max` 就是请求 GPT-6 Luna + Max。翻译后端接受 `none`、`low`、`medium`、`high`、`xhigh`、`max`，尚不接受 `ultra`。Luna 的官方能力见 [GPT-6 Luna 模型页](https://developers.openai.com/api/docs/models/gpt-6-luna)；Codex 入口与账户可用性见 [官方 Models 说明](https://learn.chatgpt.com/docs/models)。
+目录中还可以看到 `gpt-6.2-astra`、`gpt-6.1-sol`、`gpt-6-astra` 和 `gpt-6-sol`。旧配置使用 GPT-5.6 Sol 或 Terra 的用户，可按[官方迁移说明](https://learn.chatgpt.com/docs/models)改用 GPT-6.2 Sol 或 GPT-6.1 Terra。
 
-Terra 可填写 `CODEX_MODEL=gpt-6.1-terra`，例如配合 `CODEX_REASONING_EFFORT=max`。[Terra API 模型页](https://developers.openai.com/api/docs/models/gpt-6.1-terra)列出的 effort 为 `none`、`low`、`medium`、`high`、`xhigh`、`max`；Codex 客户端目录中的可选项可能不同。本机目录还为 Terra 列出了 `ultra`，但当前翻译后端不接受该档位，不能将 Codex 应用中的全部选项直接照搬。
+**用 Luna 翻译并选择 Max** 时，将 `CODEX_MODEL` 设为 `gpt-6-luna`，将 `CODEX_REASONING_EFFORT` 设为 `max`。Fast 模式单独开关。翻译后端最高支持 `max`，会过滤目录中不支持的 `ultra` 和 `persistent` 选项。
 
-从 `.7` 起，“模型与服务设置”中的模型和 effort 均为可手动填写的下拉框。启动或切换到 Codex 时自动读取目录，也可点击“刷新模型与推理强度”。选择目录中的模型会联动 effort 选项；手动填写的新型号不会被替换，读取失败也会保留当前值。官方 [`model/list` 接口](https://learn.chatgpt.com/docs/app-server)提供模型 ID、显示名、effort 和默认档位。目录可能来自客户端缓存或内置列表，不能当作账号调用权限的确认，详见[官方模型目录说明](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)。
+启动或切换到 Codex 时，软件会通过 [`model/list`](https://learn.chatgpt.com/docs/app-server) 读取所选 CLI 的模型目录。点击“刷新模型与推理强度”可再次读取。目录可能来自缓存，也可能保留旧型号。实际调用权限取决于登录方式、套餐和工作区配置。
 
-旧型号不应继续列为当前推荐项：ChatGPT 登录下的 `gpt-5.4` / `gpt-5.4-mini` 已于 2026-08-31 退役，`gpt-5.3-codex-spark` 于 2026-09-14 退役，`gpt-5.5` 于 2026-10-14 退役。API Key 登录的可用范围和计费另按 API 规则处理，不能从订阅登录的结果推断。
-
-### `.5.4` 内置 CLI 与新版模型
-
-**`.5.4` 已将内置 CLI 更新为官方稳定版 `0.163.0`；保持 `CODEX_BIN=codex` 即可使用。** `.5.3` 及此前安装包捆绑的 CLI 为 `0.145.0`。官方 [2026-09-23 更新记录](https://learn.chatgpt.com/docs/changelog)记载 CLI **0.156.1** 加入 GPT-6 Sol/Luna 模型目录；应使用当前官方 CLI，并核对账户可用性。这个记录不代表任意账户仅升级到某个版本就一定获得权限。
-
-2026-10-18 的同机短文本对照结果：
-
-| 调用程序 | 模型 / 强度 | 结果 |
-| --- | --- | --- |
-| 安装包内 CLI `0.145.0` | `gpt-6-luna` / `max` | HTTP 400：`The 'gpt-6-luna' model is not supported when using Codex with a ChatGPT account.` |
-| `.5.4` 使用的官方稳定版 CLI `0.163.0` | 同一账号、同一模型 / 强度 | 成功返回中文译文。 |
-
-这证明该环境的问题与所调用的旧 CLI 有关，不能将报错解释为“GPT-6 Luna 普遍不支持 Codex 订阅登录”或“Luna 不支持 `max`”。表格是短文本兼容性对照；PDF 第一页及队列验证范围见发行说明。
-
-升级及排查方法：
-
-1. 优先覆盖安装 `.5.4`，`CODEX_BIN` 保持 `codex`。若仍使用 `.5.3` 或更早版本，可改填已安装新版 `codex.exe` 的完整路径，并用该路径执行 `--version` 确认。仅升级 `PATH` 中的 Codex 不会替换优先级更高的包内旧版本。
-2. 保持 `CODEX_MODEL=gpt-6-luna`，按需要选择 `high` 或 `max`；先用短文本或第一页验证。不要为了绕过模型拒绝而把模型名改为简称。
-3. 若当前 CLI 仍返回拒绝，继续核对登录账号、套餐、工作区权限和原始错误。旧版界面的 `RetryError` 只是重试异常的外层包装；`.5.4` 会直接展示结构化模型/权限拒绝并停止无效重试。
+若遇到模型拒绝，请先核对完整 ID 和实际使用的 CLI 版本。保持 `CODEX_BIN=codex` 即可使用安装包中的 CLI 0.180.0。若指定了外部路径，请用该路径运行 `--version`，再核对账户权限和原始错误。
 
 此处设置属于 **Codex 服务**。另一个 **ChatGPT 聊天服务** 从当前网页读取模型选项，不能照抄这里的 CLI 模型 ID。
 

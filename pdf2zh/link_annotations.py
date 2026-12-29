@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 from io import BytesIO
+import re
 
 from pdfminer.pdfdocument import PDFDestinationNotFound, PDFDocument
 from pdfminer.pdfparser import PDFParser
@@ -16,9 +17,101 @@ from pymupdf import (
     LINK_LAUNCH,
     LINK_NAMED,
     LINK_URI,
+    PDF_ANNOT_LINK,
     Page,
+    Rect,
     get_pdf_str,
 )
+
+
+def _page_links_with_xrefs(page):
+    """Recover missing annotation IDs without pairing links by array position.
+
+    MuPDF returns zero IDs for an entire page when one of its link
+    annotations has no action. Match a unique hit rectangle and verify
+    named destinations when possible. Ignore inert annotation rectangles.
+    """
+    links = page.get_links()
+    if not any(not link.get("xref") for link in links):
+        return links
+    used = {link["xref"] for link in links if link.get("xref")}
+    doc = page.parent
+    candidates = {}
+    for ref, kind, *_ in page.annot_xrefs():
+        if not ref or kind != PDF_ANNOT_LINK or ref in used:
+            continue
+        dtype, target = doc.xref_get_key(ref, "Dest")
+        if dtype == "null":
+            action, value = doc.xref_get_key(ref, "A/S")
+            if action == "null":
+                continue
+            if value == "/GoTo":
+                dtype, target = doc.xref_get_key(ref, "A/D")
+        t, raw = doc.xref_get_key(ref, "Rect")
+        if t != "array" or len(raw) > 256:
+            continue
+        try:
+            coords = [float(c) for c in raw.strip("[]").split()]
+        except ValueError:
+            continue
+        if len(coords) != 4:
+            continue
+        rect = (
+            Rect(coords).normalize() * page.transformation_matrix * page.rotation_matrix
+        )
+        candidates[ref] = (rect, target if dtype == "string" else None)
+    result = []
+    for link in links:
+        if not link.get("xref"):
+            refs = [
+                ref
+                for ref, (rect, dest) in candidates.items()
+                if ref not in used
+                and all(abs(a - b) < 0.02 for a, b in zip(rect, link["from"]))
+                and (
+                    dest is None
+                    or not link.get("nameddest")
+                    or link["nameddest"] == dest
+                )
+            ]
+            if len(refs) == 1:
+                link = {**link, "xref": refs[0]}
+                used.add(refs[0])
+        result.append(link)
+    return result
+
+
+def _resolved_named_view(source, name, destinations):
+    """Use a source-resolved named view for indirect name-tree limits."""
+    if not name:
+        return None
+    value = destinations.get(name) or {}
+    page = value.get("page", -1)
+    view = value.get("dest", "")
+    if (
+        not isinstance(page, int)
+        or not 0 <= page < len(source)
+        or not isinstance(view, str)
+    ):
+        return None
+    words = view.split()
+    arities = {
+        "/Fit": 0,
+        "/FitB": 0,
+        "/FitR": 4,
+        "/XYZ": 3,
+        "/FitH": 1,
+        "/FitV": 1,
+        "/FitBH": 1,
+        "/FitBV": 1,
+    }
+    if not words or len(words) - 1 != arities.get(words[0]):
+        return None
+    if not all(
+        re.fullmatch(r"null|[+-]?(?:\d+(?:\.\d*)?|\.\d+)", s) for s in words[1:]
+    ):
+        return None
+    return source.page_xref(page), " ".join(words)
 
 
 def _copy_pdf_value(value, parsed, source, destination, copied_refs) -> str:
@@ -125,7 +218,9 @@ def restore_imported_uri_links(
     }
     for page_number, source_page in enumerate(source):
         copied_page = destination[start_at + page_number]
-        source_links = source_page.get_links()
+        source_links = [
+            link for link in _page_links_with_xrefs(source_page) if link.get("xref")
+        ]
         if not any(
             source.xref_get_key(link["xref"], "A/S")[1] == "/URI"
             for link in source_links
@@ -136,8 +231,9 @@ def restore_imported_uri_links(
             parsed_destination = PDFDocument(PDFParser(BytesIO(destination.tobytes())))
         existing = [
             link
-            for link in copied_page.get_links()
-            if destination.xref_get_key(link["xref"], "A/S")[1]
+            for link in _page_links_with_xrefs(copied_page)
+            if link.get("xref")
+            and destination.xref_get_key(link["xref"], "A/S")[1]
             in ("/URI", "/Launch", "/GoToR")
         ]
         for link in source_links:
@@ -264,15 +360,42 @@ def restore_imported_named_links(
         raise ValueError("imported page range is outside the destination document")
     parsed = None
     page_numbers = {source.page_xref(index): index for index in range(len(source))}
+    names = None
     for page_number, source_page in enumerate(source):
         copied_page = destination[start_at + page_number]
-        existing = copied_page.get_links()
-        for link in source_page.get_links():
+        existing = [
+            old for old in _page_links_with_xrefs(copied_page) if old.get("xref")
+        ]
+        for link in _page_links_with_xrefs(source_page):
             if link["kind"] != LINK_NAMED:
                 continue
             if parsed is None:
                 parsed = PDFDocument(PDFParser(BytesIO(source.tobytes())))
-            resolved = _internal_destination(parsed, link["xref"])
+            # A live MuPDF page can cache the pre-translation hit rectangle.
+            # The serialized annotation is authoritative after a reflow. Use
+            # the same page transform as the importer for unrotated pages.
+            if link.get("xref") and not source_page.rotation:
+                annotation = dict_value(parsed.getobj(link["xref"]))
+                raw = resolve1(annotation.get("Rect"))
+                if (
+                    isinstance(raw, (list, tuple))
+                    and len(raw) == 4
+                    and all(isinstance(v, (int, float)) for v in raw)
+                ):
+                    actual = Rect(raw) * source_page.transformation_matrix
+                    if not actual.is_empty and any(
+                        abs(a - b) > 0.01 for a, b in zip(actual, link["from"])
+                    ):
+                        link = {**link, "from": actual}
+            resolved = (
+                _internal_destination(parsed, link["xref"])
+                if link.get("xref")
+                else None
+            )
+            if resolved is None and link.get("nameddest"):
+                if names is None:
+                    names = source.resolve_names()
+                resolved = _resolved_named_view(source, link["nameddest"], names)
             if resolved is None or resolved[0] not in page_numbers:
                 # Some source PDFs contain names with no destination. Retain
                 # those references without guessing a page for a broken link.

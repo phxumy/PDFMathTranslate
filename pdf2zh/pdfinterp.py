@@ -1,6 +1,7 @@
 import logging
 import math
 from asyncio import CancelledError
+from io import StringIO
 from typing import Any, Dict, Optional, Sequence, Tuple, cast
 import numpy as np
 
@@ -305,7 +306,28 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
     def do_f(self) -> None:
         """Fill path using nonzero winding number rule"""
         # self.device.paint_path(self.graphicstate, False, True, False, self.curpath)
+        self._pending_filled_rule_marker = ""
+        self._pending_uri_underline_marker = ""
         self._record_filled_horizontal_rule()
+        # Some publishers paint a zero-height, two-point filled line under
+        # each hyperlink. Require an exact link match before marking it.
+        underline = getattr(self.device, "mark_uri_underline", None)
+        if (
+            callable(underline)
+            and (
+                len(self.curpath) == 2
+                or len(self.curpath) == 3
+                and self.curpath[-1][0] == "h"
+            )
+            and self.curpath[0][0] == "m"
+            and self.curpath[1][0] == "l"
+        ):
+            self._pending_uri_underline_marker = underline(
+                apply_matrix_pt(self.ctm, self.curpath[0][-2:]),
+                apply_matrix_pt(self.ctm, self.curpath[1][-2:]),
+                self.graphicstate,
+                filled=True,
+            )
         self._pending_orcid_badge_marker = ""
         marker = getattr(self.device, "mark_orcid_badge_path", None)
         if callable(marker):
@@ -326,13 +348,27 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
         self.curpath = []
 
     def _record_filled_horizontal_rule(self):
-        """Record thin black source rectangles without removing their fill."""
+        """Identify printed URI underlines, otherwise record black rule candidates."""
         color = self.graphicstate.ncolor
-        if color not in (None, 0) and not (
+        black = color in (None, 0) or (
             isinstance(color, (tuple, list))
             and (
                 tuple(color) == (0, 0, 0, 1) or len(color) in (1, 3) and not any(color)
             )
+        )
+        # Some journals use a dark ICC ink even for ordinary black type.
+        # Keep this limited to near-neutral three-component fills. A rule
+        # still requires complete matching numerator/denominator geometry.
+        neutral_ink = (
+            isinstance(color, (tuple, list))
+            and len(color) == 3
+            and all(isinstance(v, (int, float)) and 0 <= v <= 0.20 for v in color)
+            and max(color) - min(color) <= 0.035
+            and getattr(getattr(self, "ncs", None), "name", None)
+            in {"ICCBased", "DeviceRGB"}
+        )
+        if not (black or neutral_ink) and not getattr(
+            self.device, "printed_address_rows", None
         ):
             return
         if (
@@ -355,7 +391,14 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
             return
         x0, y0 = min(p[0] for p in points), min(p[1] for p in points)
         x1, y1 = max(p[0] for p in points), max(p[1] for p in points)
-        if not (0.05 <= y1 - y0 <= 2 and x1 - x0 >= max(4, 4 * (y1 - y0))):
+        vertical = (
+            (black or neutral_ink)
+            and 3 <= y1 - y0 <= 26
+            and 0.018 * (y1 - y0) <= x1 - x0 <= 0.16 * (y1 - y0)
+        )
+        if not vertical and not (
+            0.05 <= y1 - y0 <= 2 and x1 - x0 >= max(2.75, 4 * (y1 - y0))
+        ):
             return
         if any(
             abs(p[0] - q[0]) > 1e-6 and abs(p[1] - q[1]) > 1e-6
@@ -364,11 +407,28 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
             return
         if len({(round(x, 6), round(y, 6)) for x, y in points}) != 4:
             return
+        if vertical:
+            item = getattr(self.device, "cur_item", None)
+            remember = getattr(self.device, "mark_filled_rule", None)
+            if item is not None and callable(remember):
+                self._pending_filled_rule_marker = remember(item, (x0, y0, x1, y1))
+            return
+        underline = getattr(self.device, "mark_printed_address_rule", None)
+        if callable(underline):
+            self._pending_uri_underline_marker = underline((x0, y0, x1, y1))
+            if self._pending_uri_underline_marker:
+                return
+        if not (black or neutral_ink):
+            return
         item = getattr(self.device, "cur_item", None)
         if item is not None:
-            if not hasattr(item, "_pdf2zh_filled_rules"):
-                item._pdf2zh_filled_rules = []
-            item._pdf2zh_filled_rules.append((x0, y0, x1, y1))
+            if black:
+                if not hasattr(item, "_pdf2zh_filled_rules"):
+                    item._pdf2zh_filled_rules = []
+                item._pdf2zh_filled_rules.append((x0, y0, x1, y1))
+            remember = getattr(self.device, "mark_filled_rule", None)
+            if callable(remember) and x1 - x0 <= 65 and y1 - y0 <= 1.2:
+                self._pending_filled_rule_marker = remember(item, (x0, y0, x1, y1))
 
     def do_F(self) -> None:
         """Fill path using nonzero winding number rule (obsolete)"""
@@ -423,7 +483,7 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
         """Set color for nonstroking operations"""
         return self.do_scn()
 
-    def do_Do(self, xobjid_arg: PDFStackT) -> None:
+    def do_Do(self, xobjid_arg: PDFStackT) -> str | None:
         # 重载设置 xobj 的 obj_patch
         """Invoke named XObject"""
         xobjid = literal_name(xobjid_arg)
@@ -503,16 +563,21 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
             self.device.begin_figure(xobjid, (0, 0, 1, 1), MATRIX_IDENTITY)
             self.device.render_image(xobjid, xobj)
             self.device.end_figure(xobjid)
+            track = getattr(self.device, "mark_inline_stencil", None)
+            if not self.form_path and track and xobj.get("ImageMask"):
+                return track(xobjid, xobj, self.ctm, self.graphicstate.ncolor)
         else:
             # unsupported xobject type.
             pass
 
-    def _extract_fraction_image_rule(self, xobj) -> bool:
+    def _extract_fraction_image_rule(self, xobj, *, inline=False) -> bool:
         """Move a solid one-pixel stencil fraction rule with nearby mathematics."""
         if not (
-            xobj.get("ImageMask")
-            and xobj.get("Width") == xobj.get("Height") == 1
-            and xobj.get("BitsPerComponent", 1) == 1
+            xobj.get("ImageMask", xobj.get("IM"))
+            and xobj.get("Width", xobj.get("W"))
+            == xobj.get("Height", xobj.get("H"))
+            == 1
+            and xobj.get("BitsPerComponent", xobj.get("BPC", 1)) == 1
         ):
             return False
         a, b, c, d, _, _ = self.ctm
@@ -531,8 +596,26 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
             )
         ):
             return False
-        data = xobj.get_data()
-        decode = list_value(xobj.get("Decode", [0, 1]))
+        if inline:
+            # Leave arbitrary binary artwork untouched. The unfiltered
+            # stencil is a rule only when a numerator immediately precedes
+            # it and overlaps it in page coordinates.
+            if xobj.get_filters():
+                return False
+            previous = getattr(getattr(self.device, "cur_item", None), "_objs", ())
+            if not previous or not hasattr(previous[-1], "fontname"):
+                return False
+            last = previous[-1]
+            x, y = apply_matrix_pt(self.ctm, (0, 0.5))
+            if not (
+                min(x, x + a) - 0.1 <= (last.x0 + last.x1) / 2 <= max(x, x + a) + 0.1
+                and 0 < last.y0 - y < last.size
+            ):
+                return False
+            data = xobj.rawdata
+        else:
+            data = xobj.get_data()
+        decode = list_value(xobj.get("Decode", xobj.get("D", [0, 1])))
         if not data or decode not in ([0, 1], [1, 0]):
             return False
         if bool(data[0] & 128) != (decode == [1, 0]):
@@ -550,9 +633,13 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
             return False
         state = self.graphicstate.copy()
         state.linewidth = height
+        objects = getattr(self.device.cur_item, "_objs", ())
+        count = len(objects)
         self.device.paint_path(
             state, True, False, False, [("m", 0, 0.5), ("l", 1, 0.5)]
         )
+        if len(objects) == count + 1 and hasattr(objects[-1], "pts"):
+            objects[-1]._pdf2zh_bitmap_rule = True
         return True
 
     def process_page(self, page: PDFPage) -> None:
@@ -616,7 +703,11 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
 
     def execute(self, streams: Sequence[object]) -> None:
         # 重载返回指令流
-        ops = ""
+        # A single vector plot can contain millions of drawing operators.
+        # Buffer writes so growing a large page never requires copying
+        # every preceding operator for each new coordinate.
+        ops = StringIO()
+        write = ops.write
         for stream in streams:
             filters = resolve1(stream_value(stream).get_any(("F", "Filter"), []))
             if isinstance(filters, list) and len(filters) > MAX_CONTENT_FILTER_LAYERS:
@@ -647,22 +738,32 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
                         # log.debug("exec: %s %r", name, args)
                         if len(args) == nargs:
                             if name == "EI" and isinstance(args[0], PDFStream):
+                                if self._extract_fraction_image_rule(
+                                    args[0], inline=True
+                                ):
+                                    continue
                                 # Capture raw bytes before the device can decode
                                 # the stream and discard its original rawdata.
                                 inline_image = _serialize_inline_image(args[0])
                                 func(*args)
-                                ops += inline_image
+                                write(inline_image)
                                 continue
                             replacement = func(*args)
                             if name == "Do" and replacement == "n":
-                                ops += "n "
+                                write("n ")
                                 continue
+                            if (
+                                name == "Do"
+                                and isinstance(replacement, str)
+                                and replacement.startswith("%PDF2ZH_STENCIL_")
+                            ):
+                                write(replacement + "\n")
                             if not (
                                 name[0] == "T"
                                 or name in ['"', "'", "EI", "MP", "DP", "BMC", "BDC"]
                             ):  # 过滤 T 系列文字指令，因为 EI 的参数是 obj 所以也需要过滤（只在少数文档中画横线时使用），过滤 marked 系列指令
                                 p = " ".join(_serialize_pdf_operand(x) for x in args)
-                                ops += f"{p} {name} "
+                                write(f"{p} {name} ")
                     else:
                         # log.debug("exec: %s", name)
                         targs = func()
@@ -670,21 +771,25 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
                             targs = []
                         if not (name[0] == "T" or name in ["BI", "ID", "EMC"]):
                             p = " ".join(_serialize_pdf_operand(x) for x in targs)
-                            if name == "S" and getattr(
+                            if name in {"S", "f", "f*", "F"} and getattr(
                                 self, "_pending_uri_underline_marker", ""
                             ):
-                                ops += self._pending_uri_underline_marker + "\n"
+                                write(self._pending_uri_underline_marker + "\n")
                                 self._pending_uri_underline_marker = ""
                             if name in {"f", "f*", "F"} and getattr(
                                 self, "_pending_orcid_badge_marker", ""
                             ):
-                                ops += self._pending_orcid_badge_marker + "\n"
+                                write(self._pending_orcid_badge_marker + "\n")
                                 self._pending_orcid_badge_marker = ""
-                            ops += f"{p} {name} "
+                            if name in {"f", "f*", "F"} and getattr(
+                                self, "_pending_filled_rule_marker", ""
+                            ):
+                                write(self._pending_filled_rule_marker + "\n")
+                                self._pending_filled_rule_marker = ""
+                            write(f"{p} {name} ")
                 elif settings.STRICT:
                     error_msg = "Unknown operator: %r" % name
                     raise PDFInterpreterError(error_msg)
             else:
                 self.push(obj)
-        # print('REV DATA',ops)
-        return ops
+        return ops.getvalue()

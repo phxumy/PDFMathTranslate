@@ -4,6 +4,11 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal
+from pdf2zh.journal_references import (
+    colon_reference_spans,
+    comma_date_titles,
+    has_vancouver_doi_tail,
+)
 from pdf2zh.source_segmentation import (
     scientific_abbreviation_spans,
     scientific_reference_spans,
@@ -19,7 +24,7 @@ from pdf2zh.translation_policy import (
 )
 
 _ENGLISH_WORD_RE = re.compile(r"[A-Za-z]{2,}")
-_FIRST_ALPHA_RE = re.compile(r"[A-Za-z]")
+_FIRST_ALPHA_RE = re.compile(r"[A-Za-zА-Яа-яЁё]")
 _SENTENCE_END_RE = re.compile(r"[.!?](?=(?:[\"'\u2019\u201d)\]]|\s|$))")
 _TERMINAL_RE = re.compile(
     r"[.!?](?:[\"'\u2019\u201d)\]]|\s|\{\s*v\d+\s*\})*$",
@@ -81,6 +86,8 @@ class FlowSegment:
     page_height: float
     region_kind: str = "plain text"
     formula_texts: tuple[str, ...] = ()
+    break_offsets: tuple[int, ...] = ()
+    proceedings_edge: tuple[str, int, int] | None = None
 
     @property
     def width(self) -> float:
@@ -158,12 +165,32 @@ def _looks_like_body_prose(segment: FlowSegment) -> bool:
         or text == "Check for updates"
     ):
         return False
-    if len(_ENGLISH_WORD_RE.findall(text)) < 2:
+    if (
+        len(_ENGLISH_WORD_RE.findall(text)) < 2
+        and len(re.findall(r"\b[А-Яа-яЁё]{3,}\b", text)) < 4
+    ):
         return False
     if _looks_like_reference_segment(text):
         return False
     if looks_like_author_list(text) or looks_like_affiliation(text):
-        return False
+        # A paragraph can name an institution in a later sentence. A
+        # lower-case, verb-bearing first clause can still finish the body
+        # sentence at the bottom of the preceding column. Do not skip it
+        # and silently join the left column to the next heading instead.
+        first, separator, rest = text.partition(". ")
+        if not (
+            separator
+            and rest[:1].isupper()
+            and text[:1].islower()
+            and "@" not in text
+            and len(_ENGLISH_WORD_RE.findall(first)) >= 7
+            and re.search(
+                r"\b(?:were|was|is|are|gave|had|has|have|did|[a-z]{3,}ed)\b", first
+            )
+            and not looks_like_affiliation(first)
+            and not looks_like_author_list(first)
+        ):
+            return False
     return True
 
 
@@ -185,6 +212,19 @@ def _looks_like_reference_segment(text: str) -> bool:
     """
 
     compact = text.strip()
+    # A numbered method with a run-in label can continue across a page.
+    # Skipping it can join text from the previous column to an unrelated
+    # sentence on the following page. Require a complete prose subject.
+    if (
+        re.match(
+            r"^\d{1,2}\.\s+[A-Z][a-z-]+(?:\s+[a-z-]+){1,6}:\s+"
+            r"(?:We\s+(?:can|may|use|choose|consider)|This\s+(?:method|approach|procedure))\b",
+            compact,
+        )
+        and not _has_reference_terminal(compact)
+        and len(_ENGLISH_WORD_RE.findall(compact)) >= 9
+    ):
+        return False
     markers = find_reference_markers(compact)
     if any(not compact[: marker.start].strip() for marker in markers):
         return True
@@ -206,6 +246,14 @@ def _has_incomplete_reference_author_structure(text: str) -> bool:
     relaxation because its lone initial/surname-like token is embedded later.
     """
 
+    # Vancouver bylines use unpunctuated initials after each surname.
+    # Require the entire initial sequence and a capitalized title onset.
+    if re.match(
+        r"^\s*(?:[A-ZÀ-Þ][\w'’-]{1,48}\s+[A-Z](?:-?[A-Z]){0,3},\s+){2,20}"
+        r"[A-ZÀ-Þ][\w'’-]{1,48}\s+[A-Z](?:-?[A-Z]){0,3}\.\s+[A-ZÀ-Þ][a-zà-ÿ]",
+        text,
+    ):
+        return True
     matches = list(_REFERENCE_AUTHOR_NAME_RE.finditer(text))
     if len(matches) >= 2:
         return True
@@ -256,6 +304,7 @@ def _has_reference_terminal(text: str, formula_texts: Sequence[str] = ()) -> boo
         _REFERENCE_YEAR_END_RE.search(compact)
         or _REFERENCE_VOLUME_PAGE_END_RE.search(compact)
         or _REFERENCE_PUBLISHER_YEAR_END_RE.search(compact)
+        or has_vancouver_doi_tail(compact)
     )
 
 
@@ -351,6 +400,7 @@ def _reference_geometry_is_compatible(
     right: FlowSegment,
     *,
     same_page: bool = False,
+    dated_columns: bool = False,
 ) -> bool:
     left_column = _column_index(left)
     right_column = _column_index(right)
@@ -366,7 +416,34 @@ def _reference_geometry_is_compatible(
     if min(left.width, right.width) / largest_width < 0.72:
         return False
     if left.y0 > left.page_height * 0.28:
-        return False
+        # On the last page publishers balance both columns. The transition
+        # can be well above the footer. Require multiple reference labels in
+        # each block and matching top and bottom baselines.
+        if not (
+            same_page
+            and (
+                abs(left.y0 - right.y0) < largest_size * 1.45
+                or (
+                    not dated_columns
+                    and 0 < right.y0 - left.y0 < largest_size * 5
+                    and len(find_reference_markers(left.text)) >= 4
+                    and len(find_reference_markers(right.text)) >= 4
+                    and _first_alpha_is_lower(right.text)
+                    and re.search(r",\s+[A-Z][a-zA-Z-]+\s+[a-z]{3,}\s*$", left.text)
+                    and min(left.y1 - left.y0, right.y1 - right.y0) > 18 * largest_size
+                )
+            )
+            and abs(left.y1 - right.y1) < largest_size * 0.55
+            and min(left.y1 - left.y0, right.y1 - right.y0) >= 4 * largest_size
+            and (
+                dated_columns
+                or (
+                    len(find_reference_markers(left.text)) >= 2
+                    and len(find_reference_markers(right.text)) >= 2
+                )
+            )
+        ):
+            return False
     return right.y1 >= right.page_height * 0.72
 
 
@@ -541,6 +618,11 @@ def _compatible_boundary(
 ) -> tuple[bool, tuple[str, ...]]:
     if not (_looks_like_body_prose(left) and _looks_like_body_prose(right)):
         return False, ()
+    if re.search(r"[А-Яа-яЁё]{4,}", left.text + right.text) and not (
+        re.search(r"[а-яё]{2,}-\s*$", left.text)
+        and re.match(r"\s*[а-яё]{3,}", right.text)
+    ):
+        return False, ()
     continuation_start = _continuation_start_reason(right.text)
     if (
         continuation_start is None
@@ -639,7 +721,8 @@ def _body_precedes_bottom_figure(left, segments):
     ]
     caption_refs = {right.ref for _, right in _caption_column_pairs(segments)}
     return any(
-        item.region_kind == "figure_caption" or item.ref in caption_refs
+        item.region_kind in {"figure_caption", "table_caption"}
+        or item.ref in caption_refs
         for item in below
     ) and not any(
         item.region_kind in {"plain text", "title"} and item.ref not in caption_refs
@@ -803,6 +886,86 @@ def detect_cross_page_edge(
     )
 
 
+def detect_colon_title_continuation(
+    previous: Sequence[FlowSegment],
+    following: Sequence[FlowSegment],
+    *,
+    occupied: Sequence[FragmentSpan] = (),
+) -> ContinuationGroup | None:
+    """Join only verified title fragments across unnumbered bibliography columns."""
+    tails = []
+    heads = []
+    for segments, output, leading in (
+        (previous, tails, False),
+        (following, heads, True),
+    ):
+        for segment in segments:
+            if segment.region_kind != "plain text":
+                continue
+            if segment.proceedings_edge:
+                role, left, right = segment.proceedings_edge
+                span = FragmentSpan(segment.ref, left, right)
+                if role == ("head" if leading else "tail") and not _span_overlaps(
+                    span, occupied
+                ):
+                    output.append((segment, span, "proceedings"))
+                continue
+            dated = ".:" not in segment.text
+            if dated:
+                entries = comma_date_titles(
+                    segment.text, segment.break_offsets, segment.formula_texts
+                )
+            else:
+                entries = colon_reference_spans(
+                    segment.text, formulas=segment.formula_texts
+                )
+            if len(entries) < 2:
+                continue
+            start, left, right = entries[0 if leading else -1]
+            if leading:
+                if left or right >= entries[1][0]:
+                    continue
+            elif (
+                left <= start
+                or right != len(segment.text.rstrip())
+                or _TERMINAL_RE.search(segment.text)
+            ):
+                continue
+            text = segment.text[left:right]
+            if _has_unsafe_reference_token(text) or len(text) > 1200:
+                continue
+            span = FragmentSpan(segment.ref, left, right)
+            if not _span_overlaps(span, occupied):
+                output.append((segment, span, dated))
+    matches = []
+    for left, tail, dated in tails:
+        for right, head, same_style in heads:
+            if dated != same_style:
+                continue
+            delta = right.ref.page_id - left.ref.page_id
+            if delta not in (0, 1) or not _reference_geometry_is_compatible(
+                left, right, same_page=not delta, dated_columns=dated
+            ):
+                continue
+            edge = ContinuationEdge(
+                left.ref,
+                right.ref,
+                "page" if delta else "column",
+                (
+                    "line_hyphen_candidate"
+                    if left.text.rstrip().endswith("-")
+                    else "normal"
+                ),
+                0.98,
+                (
+                    "author-year-title" if dated else "author-colon-title",
+                    "dated-reference-list",
+                ),
+            )
+            matches.append(ContinuationGroup(edge, (tail, head)))
+    return matches[0] if len(matches) == 1 else None
+
+
 def detect_reference_note_continuations(
     segments: Sequence[FlowSegment],
     *,
@@ -942,16 +1105,21 @@ def detect_reference_continuation(
             # Use that entry's column only when a complete venue/year suffix
             # and a small positive indent confirm the continuation.
             hanging = (
-                not same_page
-                and head_segment.size
+                head_segment.size
                 < head_segment.x0 - next_segment.x0
                 <= 2.5 * head_segment.size
                 and head_segment.x1 <= next_segment.x1 + head_segment.size
-                and re.search(
-                    r"\d+\s*,\s*\d+(?:[-–]\d+)?\s*\((?:19|20)\d{2}\)\.?\s*$",
-                    _resolved_reference_text(
-                        head_segment.text, head_segment.formula_texts
-                    ),
+                and (
+                    has_vancouver_doi_tail(head_segment.text)
+                    or (
+                        not same_page
+                        and re.search(
+                            r"\d+\s*,\s*\d+(?:[-–]\d+)?\s*\((?:19|20)\d{2}\)\.?\s*$",
+                            _resolved_reference_text(
+                                head_segment.text, head_segment.formula_texts
+                            ),
+                        )
+                    )
                 )
             )
             if (
