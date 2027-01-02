@@ -23,6 +23,7 @@ from pdf2zh.scanned_pdf import (
     english_scan_sections_to_preserve,
     horizontal_fit_scale,
     prepare_scan_background,
+    unsafe_ocr_overlay,
 )
 
 
@@ -183,6 +184,38 @@ def test_long_single_line_translation_gets_uniform_width_fit():
     assert (
         horizontal_fit_scale(source_left=20, source_right=120, target_right=100) == 1.0
     )
+
+
+def test_dark_plates_do_not_hide_white_paper_around_ocr_lines():
+    with pymupdf.open() as canvas, pymupdf.open() as doc:
+        art = canvas.new_page(width=400, height=500)
+        art.draw_rect((0, 285, 400, 500), fill=(0, 0, 0))
+        lines = [
+            ((20, 23 + i * 14), "OCR lines on the page above the photograph")
+            for i in range(18)
+        ]
+        for pos, label in lines:
+            art.insert_text(pos, label, fontsize=10)
+        page = doc.new_page(width=400, height=500)
+        page.insert_image(page.rect, pixmap=art.get_pixmap())
+        for pos, label in lines:
+            page.insert_text(pos, label, fontsize=10, render_mode=3)
+        picture = rgb(page)
+        assert (picture[:, :, 0] >= 245).mean() < 0.70
+        assert detect_scan_background(page, picture) is not None
+        blank = picture.copy()
+        blank[:280] = 255
+        assert detect_scan_background(page, blank) is None
+
+
+def test_unmasked_scan_guard_requires_hidden_text_and_page_image():
+    with make_source(colour=True) as doc:
+        assert detect_scan_background(doc[0], rgb(doc[0])) is None
+        assert unsafe_ocr_overlay(doc[0])
+    with make_source(hidden=False) as doc:
+        assert not unsafe_ocr_overlay(doc[0])
+    with make_source(scanned=False) as doc:
+        assert not unsafe_ocr_overlay(doc[0])
 
 
 def test_native_short_label_retains_its_font_size_when_translation_fits_page():

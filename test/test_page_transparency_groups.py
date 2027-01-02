@@ -47,6 +47,29 @@ def test_imported_blending_group_copies_references_without_changing_source(
         assert source.tobytes(no_new_id=True) == source_before
 
 
+@pytest.mark.parametrize("kind", ["free", "null", "out_of_range"])
+def test_unresolvable_group_color_is_treated_as_absent(kind):
+    with source_document() as source, pymupdf.open() as target:
+        missing = source.get_new_xref()
+        if kind == "null":
+            source.update_object(missing, "null")
+        if kind == "out_of_range":
+            missing += 48
+        group = int(source.xref_get_key(source[0].xref, "Group")[1].split()[0])
+        source.xref_set_key(group, "CS", f"{missing} 0 R")
+        assert source.xref_get_key(group, "CS") == ("xref", f"{missing} 0 R")
+        before = source.tobytes(no_new_id=True)
+        target.insert_pdf(source)
+        restore_imported_transparency_groups(source, target, start_at=0)
+        with pymupdf.open(stream=target.tobytes()) as saved:
+            page = saved[0]
+            assert saved.xref_get_key(page.xref, "Group/CS")[0] == "null"
+            assert saved.xref_get_key(page.xref, "Group/S")[1] == "/Transparency"
+            assert saved.xref_get_key(page.xref, "Group/I")[1] == "false"
+            assert page.get_pixmap().samples == source[0].get_pixmap().samples
+        assert source.tobytes(no_new_id=True) == before
+
+
 @pytest.mark.parametrize("skip_subset", [False, True])
 def test_bilingual_pipeline_preserves_translated_page_compositing(
     tmp_path, skip_subset

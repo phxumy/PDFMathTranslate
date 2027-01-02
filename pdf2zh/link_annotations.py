@@ -192,6 +192,23 @@ def restore_imported_transparency_groups(
         if parsed is None:
             parsed = PDFDocument(PDFParser(BytesIO(source.tobytes(no_new_id=True))))
         group = dict_value(parsed.getobj(page.xref)).get("Group")
+        # A producer can leave /CS pointing at a free xref. PDF readers
+        # interpret that reference as null. Do not allocate a dangling
+        # destination object or discard the other blending parameters.
+        attributes = resolve1(group)
+        if isinstance(attributes, dict):
+            color = attributes.get("CS")
+            if isinstance(color, PDFObjRef) and resolve1(color) is None:
+                try:
+                    absent = color.objid >= source.xref_length() or source.xref_object(
+                        color.objid
+                    ).strip() in {"", "null"}
+                except RuntimeError as exc:
+                    if "cannot find object in xref" not in str(exc):
+                        raise
+                    absent = True
+                if absent:
+                    group = {k: v for k, v in attributes.items() if k != "CS"}
         destination.xref_set_key(
             destination.page_xref(start_at + page_number),
             "Group",

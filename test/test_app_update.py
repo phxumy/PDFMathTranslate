@@ -58,6 +58,7 @@ class Response:
 
 
 def test_version_order_is_numeric_and_rejects_other_projects():
+    assert version_key("v1.9.11-codex.8") > version_key("v1.9.11-codex.7.9")
     assert version_key("v1.9.11-codex.10") > version_key("v1.9.11-codex.9")
     assert version_key("v1.9.11-codex.5.1") > version_key("v1.9.11-codex.5")
     assert version_key("v1.9.11-codex.5.10") > version_key("v1.9.11-codex.5.9")

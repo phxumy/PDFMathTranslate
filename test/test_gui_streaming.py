@@ -164,6 +164,21 @@ def test_page_preview_arrives_before_final_output(ui):
         iterator.close()
 
 
+def test_recovered_paragraphs_have_a_visible_review_notice(ui):
+    def translate(*args, **kwargs):
+        kwargs["progress_callback"](
+            TranslationProgress(
+                "complete", 2, 2, None, 4, preserved=((2, 3, "number_mismatch"),)
+            )
+        )
+        return ("mono.pdf", "mono.pdf", "dual.pdf", {}, {}, {})
+
+    ui["translate_file"].side_effect = translate
+    final = list(stream(ui))[-1]
+    assert "第 2 页有 1 段保留原文" in final[7]
+    assert final[8]["last_review_pages"] == [2]
+
+
 def test_stream_failure_releases_update_guard_and_exposes_message(ui):
     ui["translate_file"].side_effect = RuntimeError("account unavailable")
     iterator = stream(ui)

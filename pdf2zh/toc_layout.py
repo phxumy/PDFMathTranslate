@@ -159,6 +159,68 @@ def _column_contents(ltpage: LTPage) -> list[TocEntry]:
     return entries
 
 
+def _unruled_contents(lines, width):
+    """Detect one aligned page column under a centered contents heading.
+
+    Stop at the first non-entry. In supplements the first full section can
+    start immediately below the index, often with the very same title.
+    """
+    for index, heading in enumerate(lines):
+        if not _HEADING.fullmatch(_text(heading).strip()):
+            continue
+        if abs(heading[0].x0 + heading[-1].x1 - width) > 0.15 * width:
+            continue
+        entries = []
+        previous = 0
+        last_y = heading[0].y0
+        for row in lines[index + 1 :]:
+            chars = [c for c in row if c.get_text().strip()]
+            if not chars or not chars[-1].get_text().isdigit():
+                break
+            em = median(c.size for c in chars)
+            split = len(chars) - 1
+            while (
+                split
+                and chars[split - 1].get_text().isdigit()
+                and chars[split].x0 - chars[split - 1].x1 < 0.2 * em
+            ):
+                split -= 1
+            label, number = chars[:split], chars[split:]
+            edge = number[-1].x1
+            if (
+                not label
+                or not re.fullmatch(r"[0-9]{1,4}", _text(number))
+                or not re.match(
+                    r"(?:[A-Z]{0,3}\d+(?:\.\d+)*|[IVXLCDM]+|[A-Z])\.", _text(label)
+                )
+                or not re.search(r"[A-Za-z]{4}", _text(label))
+                or number[0].x0 - label[-1].x1 < 1.2 * em
+                or edge < width * 0.72
+                or label[0].x0 > width * 0.38
+                or last_y - number[-1].y0 > 3.5 * em
+                or (entries and abs(edge - entries[0].page_right) > 0.32 * em)
+                or int(_text(number)) < previous
+            ):
+                break
+            previous = int(_text(number))
+            last_y = number[-1].y0
+            entries.append(
+                TocEntry(
+                    label,
+                    [],
+                    number,
+                    label[0].x0,
+                    number[0].x0 - 0.7 * em,
+                    min(c.y0 for c in chars),
+                    max(c.y1 for c in chars),
+                    edge,
+                )
+            )
+        if len(entries) >= 4 and previous > int(_text(entries[0].page_number)):
+            return entries
+    return []
+
+
 def detect_toc_layout(ltpage: LTPage) -> TocLayout:
     """Recover aligned contents rows, including multi-line entries.
 
@@ -177,7 +239,9 @@ def detect_toc_layout(ltpage: LTPage) -> TocLayout:
         if not matches and any(
             "contents" in t.casefold() or "目录" in t for t in texts
         ):
-            return _layout(_column_contents(ltpage))
+            return _layout(
+                _column_contents(ltpage) or _unruled_contents(lines, ltpage.width)
+            )
         return empty
     edge = median(lines[i][-1].x1 for i, _ in matches)
     matches = [(i, match) for i, match in matches if abs(lines[i][-1].x1 - edge) <= 12]

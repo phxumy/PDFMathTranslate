@@ -2,6 +2,8 @@
 
 每次修改断句、字体、排版、翻译校验或缓存规则后，先运行仓库中的合成样本，再用同一批本地原稿复测。论文、译文、路径清单和缓存留在本机。仓库测试用简短构造样本覆盖问题结构，安装包只包含程序和运行资源。
 
+各阶段的数据和安全回退见[页面计划与安全回退](PDF_ARCHITECTURE_zh-CN.md)。开发期间可以只做离线验证，盲测保留到版本验收。
+
 ## 1. 运行自动测试
 
 在项目根目录使用装有项目依赖的 Python。下面的命令不会调用翻译模型。
@@ -78,3 +80,40 @@ python script/replay_pdf_corpus.py local/manifest.json --output local/rerun-01 -
 - 对历史故障的关键位置保留正向和反向断言。表格中的标识可以原样保留，说明文字仍要翻译。参考文献单独核对题名、作者、刊名和卷页。
 - Precise 在默认 Codex 中文翻译中会用 Fast 复核发生明显叠印、作者上标与单位编号粘连、参考文献合并的页面。翻译日志会列出这些页面。检查既要覆盖原始问题，还要确认其他页未变化。
 - 最后用待交付安装包中的程序再次核验，记录应用版本、源文件摘要值、排版引擎、页数及未解决的问题。离线检查不能替代全文语义审校。
+
+## 5. 固定开发、回归与盲测样本
+
+准备两份独立清单，格式沿用第 2 节。已见样本写入 `known.json`，尚未用于调试或验收的原稿写入 `unseen.json`。每条至少提供 `id`、`source`、`source_sha256`。建议用同一 DOI 或规范化作品标识作为 `work_id`，防止同一论文的不同版本跨组。相同哈希和重复作品标识都会阻止冻结。仅允许开发使用的记录加 `"development_only": true`。
+
+盲测条目须标记 `"unseen": true`，不能夹带旧译文、检查规则或人工结论。工具只读哈希、文件结构和页数，无须提取盲测正文。哈希只能排除字节相同的文件，未参与开发的事实需由样本提供方确认。封存依靠清单和流程隔离，文件仍保存在本机。
+
+~~~powershell
+python script/pdf_benchmark.py freeze local/known.json local/unseen.json local/v1
+python script/pdf_benchmark.py check local/v1 development
+python script/pdf_benchmark.py check local/v1 regression
+python script/pdf_benchmark.py check local/v1 blind
+~~~
+
+默认抽取 80 篇开发、30 篇回归和 30 篇盲测。可用 `--sizes 80 30 30` 与 `--seed pdf2zh-v1` 指定规模和排序种子。同一候选池的顺序不会改变分组。冻结只写新目录，生成 `lock.json` 和三份分组清单。保持原稿路径不变，迁移或更新需另建版本。开发集用于调试，回归集只核对被冻结的条件。固定样本之间不要按修复结果互换。
+
+第 3 节重跑脚本接受其中任一组的 `manifest.json`。盲测运行另需 `--evaluate-blind`，要求核验完整清单并使用新缓存，不能只挑几篇或指定旧缓存。启用模型请求会发送文档片段，冻结和离线核验不会。盲测结果进入调试后，应把这些原稿移出下一批盲测候选。
+
+## 6. 记录首次人工验收
+
+回归组的自动检查报告按第 2 或 3 节生成。使用同一个冻结版本生成复核表，把原始空表留作记录，在副本中逐篇填写。命令中的 `candidate-01` 应替换为本次构建标识。
+
+~~~powershell
+python script/pdf_benchmark.py review-template local/v1 regression local/run/report.json --output local/run/blank.json
+Copy-Item -LiteralPath local/run/blank.json -Destination local/run/reviews.json
+python script/pdf_benchmark.py score local/v1 regression local/run/report.json --reviews local/run/reviews.json --version candidate-01 --output local/run/score.json
+~~~
+
+| 人工复核字段 | 记录方式 | 目标 |
+| --- | --- | --- |
+| first_pass | 首次人工检查是否无需修订即可接受，填布尔值 | 按文章统计，至少 90% |
+| serious_layout_errors | 严重遮挡、越界、公式错位等影响阅读的错误处数 | 每 100 页至多 1 处 |
+| formula_errors、number_errors | 分别填写公式错误数和数值错误数，包含遗漏 | 合计 0 处 |
+| regressions | 已修复问题复发的处数 | 0 处 |
+| manual_intervention | 是否需要人工改动原稿、译文或排版，填布尔值 | 按文章统计，至多 5% |
+
+报告按组独立生成。缺少文章、缺少人工复核或留空时，质量指标保持空值，不能把未核验计为通过。工具核对原稿、单语和双语 PDF 的哈希，拒绝将旧译稿的人工结论移到新文件。自动检查失败或人工指标未达标时返回 1，证据不完整返回 2，全部通过返回 0。自动提示与保留原文分开计数，历史文件没有回退记录时标为未知。

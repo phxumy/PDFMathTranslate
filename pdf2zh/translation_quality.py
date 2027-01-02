@@ -675,7 +675,8 @@ def measured_quantity_matches(text: str, values: dict[str, str]):
             ):
                 continue
         elif not re.fullmatch(
-            r"(?:[pmnfμµukMGT]?(?:L|M|g|s|mol|Hz|V|W|J|A|Pa|m)|(?:[°◦]|\^\{[°◦]\})[CF])[),.;]?",
+            r"(?:[pmnfμµukMGT]?(?:L|M|g|s|mol|Hz|V|W|J|A|Pa|m)|(?:[°◦]|\^\{[°◦]\})[CF]|±\s*\d+(?:\.\d+)?\s*%|"
+            r"[×⋅]\s*10(?:[−+-]?\d{1,3}|[⁻⁺]?[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3}))[),.;]?",
             formula,
         ):
             continue
@@ -689,10 +690,194 @@ def measurement_bindings(text: str, values: dict[str, str]) -> Counter:
     )
 
 
+_EDGE_VALUE = r"[+−–-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+−-]?\d+)?"
+_RIGHT_QUANTITY = re.compile(
+    rf"{_EDGE_VALUE}(?:[ \t]*(?:[–—~～至到]|-(?!\s))\s*{_EDGE_VALUE})?"
+)
+_RELATION = r"[=≈∼≃≡<>≤≥≲≳]"
+# A legacy Symbol encoding may put the same nonbreaking-space code on
+# both sides of a relation. Only accept the paired pattern for binding.
+# Keep the actual glyphs and their original positions in the PDF.
+_VALUE_IN_TOKEN = re.compile(
+    rf"(?:{_RELATION}\s*|\uf0a0{_RELATION}\uf0a0){_EDGE_VALUE}$"
+)
+
+
+def trailing_quantities(text, values, *, allow_connector=False):
+    """Return the visible half of a measurement ending outside a math token.
+
+    There are two cases: a relation followed by a number and unit, or a
+    relation with its value already inside the glyph run and only the unit
+    outside. Do not interpret a variable index or footnote as a measurement.
+    """
+    for m in re.finditer(r"\{v\d+\}", text):
+        formula = values.get(m[0], "").strip()
+        relation = re.search(_RELATION + "$", formula)
+        if not relation and not _VALUE_IN_TOKEN.search(formula):
+            continue
+        start = m.end()
+        connector = (
+            re.compile(r"[ \t]*(?:等于|约为|为|是)[ \t]*").match(text, start)
+            if allow_connector
+            else None
+        )
+        if connector:
+            start = connector.end()
+        while start < len(text) and text[start] in " \t":
+            start += 1
+        number = _RIGHT_QUANTITY.match(text, start) if relation else None
+        if relation and not number:
+            continue
+        pos = number.end() if number else start
+        unit = _UNIT_AFTER_VALUE.match(text, pos)
+        if not unit:
+            continue
+        value = re.sub(r"\s+", "", number[0]) if number else ""
+        if value.startswith("–"):
+            value = "-" + value[1:]
+        value = re.sub(r"(?<=\d)[–—~～至到-](?=\d)", "–", value)
+        key = (m[0], value.replace("−", "-"), unit_after_value(text, pos))
+        yield key, (m.start(), unit.end()), (m.end(), start) if connector else None
+
+
+def edge_bindings(text, values):
+    return Counter(key for key, _, _ in trailing_quantities(text, values))
+
+
+def measurement_spans(text, values, *, attached=()):
+    """Use the same physical groups for pre-wrapping and content checks."""
+    ranges = [m.span() for m in measured_quantity_matches(text, values)]
+    ranges.extend(attached)
+    for (marker, _, _), (start, end), _ in trailing_quantities(text, values):
+        # A variable or numerator can end just before the protected
+        # relation. Keep that prefix on the same line as its value.
+        prefix = re.search(
+            r"(?<![\w./])([A-Za-zΑ-ω](?:/\d+)?)$", text[:start], re.ASCII
+        )
+        if prefix and re.match(
+            rf"^(?:[Α-ω])?\uf0a0?{_RELATION}", values.get(marker, "")
+        ):
+            start = prefix.start(1)
+        ranges.append((start, end))
+    ranges.extend(
+        m.span()
+        for m in re.finditer(r"(?<![\d.])\d+(?:\.\d+)?[ \t\u00a0]*[%％‰]", text)
+    )
+    # Text emitters can separate a Greek variable from its scripted
+    # suffix, and a scalar from a fractional or decimal continuation.
+    for part in re.finditer(
+        r"(?<![A-Za-z0-9.])(?P<base>[Α-Ωα-ωΩ]|[A-Za-z]|\d+)"
+        r"[ \t\u00a0]*(?P<token>\{v\d+\})",
+        text,
+    ):
+        base = part["base"]
+        tail = values.get(part["token"], "").strip()
+        if (
+            re.match(r"^/[A-Za-z0-9Α-Ωα-ω]", tail)
+            or base.isdigit()
+            and re.match(r"^(?:\.\d|[≤≥≲≳])", tail)
+            or not base.isascii()
+            and re.match(r"^[A-Za-z](?:$|[=≈≃/<>≤≥(])", tail)
+        ):
+            ranges.append(part.span())
+    # A roman function name between two math faces is sometimes the
+    # only prose on a line of mathematics. Keep the argument attached.
+    for item in re.finditer(
+        r"(?:(\{v\d+\})[ \t]*)?(?<![A-Za-z])((?:exp|sin|cos|log|ln)[ \t]*(\{v\d+\}))",
+        text,
+    ):
+        before = values.get(item[1], "")
+        argument = values.get(item[3], "")
+        if argument.startswith("("):
+            unmatched = before.count("[") > before.count("]") and "]" in argument
+            ranges.append((item.start() if unmatched else item.start(2), item.end()))
+    for number in re.finditer(
+        r"(?<![\dA-Za-z.])\d+(?:\.\d+)?(?:[ \t]*[–—~～至到-][ \t]*\d+(?:\.\d+)?)?(?=[ \t\u00a0])",
+        text,
+    ):
+        unit = _UNIT_AFTER_VALUE.match(text, number.end())
+        if unit:
+            ranges.append((number.start(), unit.end()))
+    # The source may use a protected thin-space glyph to separate a
+    # number from the unit. Its printed exponent belongs on this line too.
+    for number in re.finditer(r"(?<![\dA-Za-z.])\d+(?:\.\d+)?[ \t]*(\{v\d+\})", text):
+        gap = values.get(number[1], "")
+        if gap and re.fullmatch(r"[ \t\u00a0\u2009\u202f]+", gap):
+            unit = _UNIT_AFTER_VALUE.match(text, number.end())
+            if unit:
+                ranges.append((number.start(), unit.end()))
+    # Unit exponents or inverse powers can live in a separate inline
+    # math object. A bare citation after a unit must remain independent.
+    extended = []
+    for start, end in ranges:
+        tail = _FORMULA_UNIT_SUFFIX.match(text, end)
+        if tail and re.match(
+            r"^(?:[−-]\d+|[⁻⁺][⁰¹²³⁴⁵⁶⁷⁸⁹]+)", values.get(tail[1], "")
+        ):
+            end = tail.end()
+        extended.append((start, end))
+    merged = []
+    for start, end in sorted(extended):
+        if merged and start < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _restore_quantity_adjacency(source, target, values):
+    bindings = edge_bindings(source, values)
+    if not bindings:
+        return target
+    for key, _, gap in reversed(
+        list(trailing_quantities(target, values, allow_connector=True))
+    ):
+        if (
+            gap
+            and bindings[key] == 1
+            and source.count(key[0]) == target.count(key[0]) == 1
+        ):
+            # The relation is already painted. Remove only an inserted
+            # copula, never a changed value, comparison or qualifier.
+            if "约" in target[gap[0] : gap[1]] and not re.search(
+                "[≈∼≃]", values[key[0]]
+            ):
+                continue
+            target = target[: gap[0]] + " " + target[gap[1] :]
+    return target
+
+
 def normalize_scientific_reflow(
     source: str, target: str, values: dict[str, str]
 ) -> str:
     """Apply post-translation checks that need both the source and the drawn atoms."""
+    target = _restore_quantity_adjacency(source, target, values)
+    # A backend can repeat a parenthesized measurement that was already
+    # included in a protected glyph run. Require the *entire* quantity,
+    # an unambiguous marker and no separate measurement in the source.
+    for m in reversed(
+        list(
+            re.finditer(
+                r"(\{v\d+\})[ \t]*[（(][ \t]*(\d+(?:\.\d+)?)[ \t]*([fpnμµumckMGT]?(?:s|Hz|V|K|m|W))[ \t]*[）)]",
+                target,
+            )
+        )
+    ):
+        if (
+            source.count(m[1]) == target.count(m[1]) == 1
+            and re.sub(r"\s+", "", values.get(m[1], "")).endswith(
+                "(" + m[2] + m[3] + ")"
+            )
+            and not re.search(
+                r"(?<![\d.])"
+                + re.escape(m[2])
+                + r"\s*"
+                + re.escape(m[3])
+                + r"(?![A-Za-z])",
+                source,
+            )
+        ):
+            target = target[: m.start()] + m[1] + target[m.end() :]
     # An English "ref." is frequently separated from its number by a
     # protected thin space. Its punctuation is not a Chinese full stop.
     for ref in re.finditer(r"\brefs?\.\s*(\{v\d+\})(?P<close>\)?)\.", source, re.I):
@@ -4087,6 +4272,16 @@ _TITLE_UNIT_ALIASES = {
     # Include the denominator before the bare power units. Otherwise
     # "qubit" looks like residual prose and a lost denominator goes unseen.
     **{
+        f"{prefix}W/{label}": f"{prefix.replace('µ', 'μ')}W/{unit}"
+        for prefix in ("m", "μ", "µ", "n", "p")
+        for label, unit in (
+            ("量子比特", "qubit"),
+            ("通道", "channel"),
+            ("Qubit", "qubit"),
+            ("Channel", "channel"),
+        )
+    },
+    **{
         unit: unit
         for unit in (
             "GS/s",
@@ -4120,6 +4315,68 @@ _TITLE_UNIT_ALIASES = {
     "µW": "μW",
     "纳瓦": "nW",
 }
+
+# A page-level check must also handle SI values in body text and captions.
+# Reuse the title aliases, and keep prefix case (mW and MW are different).
+_UNIT_ALIASES = {
+    **_TITLE_UNIT_ALIASES,
+    **{
+        spelling: symbol
+        for base, symbol in (
+            ("hertz", "Hz"),
+            ("kilohertz", "kHz"),
+            ("megahertz", "MHz"),
+            ("gigahertz", "GHz"),
+            ("terahertz", "THz"),
+        )
+        for spelling in (base, base.capitalize())
+    },
+    "milliseconds": "ms",
+    "seconds": "s",
+    "second": "s",
+    "millisecond": "ms",
+    "microseconds": "μs",
+    "microsecond": "μs",
+    "nanoseconds": "ns",
+    "nanosecond": "ns",
+    "hours": "h",
+    "hour": "h",
+    "Ω": "Ω",
+    "纳安": "nA",
+    "小时": "h",
+    "小時": "h",
+    "秒": "s",
+    "毫秒": "ms",
+    "微秒": "μs",
+    "纳秒": "ns",
+    "皮秒": "ps",
+    "厘米": "cm",
+    "毫米": "mm",
+    "毫伏": "mV",
+    "微伏": "μV",
+    "dBc": "dBc",
+    "赫兹": "Hz",
+}
+_FORMULA_UNIT_SUFFIX = re.compile(r"[ \t\u00a0]*(\{v\d+\})")
+_UNIT_AFTER_VALUE = re.compile(
+    r"[ \t\u00a0]*[-‐‑]?[ \t\u00a0]*(?P<unit>"
+    + "|".join(map(re.escape, sorted(_UNIT_ALIASES, key=len, reverse=True)))
+    + r"|[fpnμµumckMGT]?(?:Hz|m|s|V|W|A|J|K|Pa|mol|eV|F|Ω|g)|°[CF]|dBm?|e?[ÅÅ]|h)"
+    r"(?![A-Za-z0-9_])"
+)
+
+
+def unit_after_value(text: str, position: int) -> str | None:
+    """Read one explicit unit at a verified numeric boundary."""
+    match = _UNIT_AFTER_VALUE.match(text, position)
+    if match:
+        unit = _UNIT_ALIASES.get(match["unit"], match["unit"])
+        # The angstrom sign and Latin A with a ring are canonically
+        # equivalent. Do not drop the electron charge or unit exponent.
+        return re.sub(r"^[µu](?=.)", "μ", unicodedata.normalize("NFC", unit))
+    return None
+
+
 _TITLE_VALUE_UNIT = re.compile(
     r"(?<![A-Za-z0-9.])(?P<low>\d+(?:\.\d+)?)"
     r"(?:\s*(?:[-‐‑–—−~～至到]|-?to-?)\s*(?P<high>\d+(?:\.\d+)?))?"
@@ -4196,7 +4453,7 @@ def has_suspicious_reference_title_residue(source: str, target: str) -> bool:
     if re.search(r"[\u3400-\u9fff]", target):
         measurements = _title_measurements(source)
         if measurements:
-            if re.search(r"W/(?:qubit|channel)\b", source):
+            if re.search(r"W/(?:[Qq]ubit|[Cc]hannel)\b", source):
                 target = _canonical_power_denominators(target)
             if measurements != _title_measurements(target):
                 return True

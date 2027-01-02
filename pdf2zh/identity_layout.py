@@ -6,7 +6,7 @@ import re
 import unicodedata
 from statistics import median
 
-from pdfminer.layout import LTChar, LTPage
+from pdfminer.layout import LTChar, LTFigure, LTImage, LTPage
 
 from pdf2zh.toc_layout import _lines
 from pdf2zh.translation_policy import (
@@ -25,6 +25,103 @@ def _spaced_text(line: list[LTChar]) -> str:
             pieces.append(" ")
         pieces.append(char.get_text())
     return "".join(pieces).strip()
+
+
+def is_running_banner(chars, width, height):
+    """Keep short, reverse-type mastheads intact across a detector edge."""
+    if not 6 <= len(chars) <= 150 or width <= 0 or height <= 0:
+        return False
+    visible = [c for c in chars if c.get_text().strip()]
+    if not visible or any(
+        c.y0 < 0.92 * height
+        or c.y1 > height + 1
+        or c.size <= 0
+        or abs(c.matrix[1]) + abs(c.matrix[2]) > 0.01
+        for c in visible
+    ):
+        return False
+
+    def white(c):
+        color = getattr(getattr(c, "graphicstate", None), "ncolor", None)
+        return (
+            isinstance(color, (list, tuple))
+            and len(color) in (1, 3)
+            and all(isinstance(i, (int, float)) and 0.96 <= i <= 1 for i in color)
+        )
+
+    return (
+        max(c.x1 for c in visible) - min(c.x0 for c in visible) > 0.62 * width
+        and max(c.y1 for c in visible) - min(c.y0 for c in visible) < 0.045 * height
+        and all(white(c) for c in visible)
+        and not any(0.4 * width < c.x0 < 0.6 * width for c in visible)
+    )
+
+
+def is_plot_form(chars):
+    """Detect a numerical axis and panel tags in a small vector form.
+
+    PDF forms can also contain full articles. Require sparse labels and
+    actual ticks on a common baseline, rejecting any line of prose.
+    """
+    if not 14 <= len(chars) <= 450:
+        return False
+    rows = [_spaced_text(row) for row in _lines(chars)]
+    if len(rows) < 3 or not any(re.search(r"\([a-z]\)", r) for r in rows):
+        return False
+    if any(len(re.findall(r"[A-Za-z]{3,}", r)) >= 5 for r in rows):
+        return False
+    numeric = re.compile(r"(?<![\w.])[−-]?\d+(?:\.\d+)?(?![\w.])")
+    return (
+        any(len(numeric.findall(row)) >= 3 for row in rows)
+        and sum(len(numeric.findall(row)) for row in rows) >= 6
+        and any(re.search(r"\b[A-Za-z]\s*\([A-Za-zµμ]{1,5}\)", r) for r in rows)
+    )
+
+
+def covered_date_placeholders(page):
+    """Ignore a dummy date only when a later opaque stamp covers the row.
+
+    Publisher artwork often supplies the actual date on top of an earlier
+    production placeholder. Moving the placeholder would expose stale text
+    over the visible date. A real date or an uncovered label stays intact.
+    """
+    stamps = []
+    for index, item in enumerate(page):
+        if not isinstance(item, LTFigure) or not 5 <= item.height <= 24:
+            continue
+        if item.width < 5 * item.height or len(item) != 1:
+            continue
+        image = next(iter(item))
+        if (
+            isinstance(image, LTImage)
+            and not image.imagemask
+            and not any(image.stream.get(k) for k in ("Mask", "SMask"))
+            and image.bits == 1
+        ):
+            stamps.append((index, item))
+    omitted = set()
+    for index, stamp in stamps:
+        row = [
+            c
+            for j, c in enumerate(page)
+            if j < index
+            and isinstance(c, LTChar)
+            and stamp.x0 - 0.1 <= c.x0 < c.x1 <= stamp.x1 + 0.1
+            and stamp.y0 < c.matrix[5] < stamp.y1
+            and 0.52 * stamp.height < c.size <= stamp.height
+        ]
+        if (
+            row
+            and abs(row[0].x0 - stamp.x0) <= 1
+            and max(c.matrix[5] for c in row) - min(c.matrix[5] for c in row) < 0.5
+            and re.fullmatch(
+                r"Published(?: online)?\s*:\s*xx\s+xx\s+xxxx",
+                _spaced_text(row),
+                re.I,
+            )
+        ):
+            omitted.update(map(id, row))
+    return omitted
 
 
 def _byline_classification_text(text: str) -> str:
@@ -420,6 +517,71 @@ def institutional_byline_rows(blocks, page_height):
             yield "centered_affiliation", address
 
 
+def _centered_cover_metadata(blocks, page_height):
+    """Keep bylines and DOI lines intact on sparse manuscript covers.
+
+    A wrapped title can end in the same extracted block as the byline.
+    Confirm the title/body size change, shared axis, publication row and
+    terminal DOI before separating the physical rows.
+    """
+    rows = [line for b in blocks for line in b.get("lines", ())]
+    if not 4 <= len(rows) <= 20 or page_height <= 0:
+        return
+    rows.sort(key=lambda row: row["bbox"][1])
+
+    def contents(row):
+        return "".join(s.get("text", "") for s in row.get("spans", ())).strip()
+
+    def size(row):
+        return max((s.get("size", 0) for s in row.get("spans", ())), default=0)
+
+    pub, doi = rows[-2:]
+    if not (
+        re.fullmatch(r"DOI\s*:\s*10\.\d{4,9}/\S+", contents(doi), re.I)
+        and re.fullmatch(
+            r"[A-Z][A-Za-z.\s&-]{2,70}\d{1,4},\s*[A-Z]?\d{3,10}\s*"
+            r"[–—-]\s*Published(?: online)?\s+\d{1,2}\s+[A-Za-z]+\s+\d{4}",
+            contents(pub),
+        )
+        and doi["bbox"][3] <= 0.8 * page_height
+    ):
+        return
+    x0, y0, x1, _ = pub["bbox"]
+    em = size(pub)
+    if em <= 0:
+        return
+    byline = []
+    for row in reversed(rows[:-2]):
+        if size(row) > 1.2 * em:
+            break
+        if (
+            not 0.85 * em <= size(row) <= 1.15 * em
+            or not 0.85 * em < y0 - row["bbox"][1] < 2.1 * em
+        ):
+            return
+        y0 = row["bbox"][1]
+        byline.append(row)
+    if not (byline and len(byline) <= min(6, len(rows) - 3)):
+        return
+    names = " ".join(contents(row) for row in reversed(byline))
+    if (
+        not re.search(r"\b[A-Z]\.\s*[A-ZÀ-Þ]", names)
+        or not re.search(r",|\band\b", names)
+        or re.search(r"\d{3}|[;:]", names)
+    ):
+        return
+    group = [*byline, pub, doi]
+    if any(
+        row.get("dir", (1, 0)) != (1, 0)
+        or abs(sum(row["bbox"][::2]) - x0 - x1) > 0.8 * em
+        for row in group
+    ):
+        return
+    for row in [*byline, doi]:
+        yield "publisher_identity", row["bbox"]
+    yield "publication_dates", pub["bbox"]
+
+
 def front_matter_rows(blocks, page_height):
     """Recover centered publication information from source line geometry.
 
@@ -427,6 +589,7 @@ def front_matter_rows(blocks, page_height):
     addresses. Group each address with its own wrapped postal line, before
     italics, links and commas can split it into independent formula runs.
     """
+    yield from _centered_cover_metadata(blocks, page_height)
     dates = []
     contact_tops = set()
     for block in blocks:
@@ -614,6 +777,32 @@ def front_matter_rows(blocks, page_height):
                     yield "publication_dates", line["bbox"]
     for block in blocks:
         lines = block.get("lines", ())
+        # One centered block may contain three independent rows. Sending
+        # the byline with the address changes both name order and font size.
+        if (
+            len(lines) == 3
+            and lines[-1]["bbox"][1] in dates
+            and lines[0]["bbox"][1] < page_height * 0.35
+            and all(row.get("dir", (1, 0)) == (1, 0) for row in lines)
+        ):
+            name, address, date = (row["bbox"] for row in lines)
+            names, institution = (
+                "".join(s.get("text", "") for s in row["spans"]).strip()
+                for row in lines[:2]
+            )
+            if (
+                all(
+                    abs(a[0] + a[2] - b[0] - b[2]) < 5
+                    and -2 <= b[1] - a[3] < page_height * 0.02
+                    for a, b in ((name, address), (address, date))
+                )
+                and len(re.findall(r"\b[A-Z]\.", names)) >= 2
+                and looks_like_author_list(names)
+                and looks_like_affiliation(institution)
+            ):
+                yield "publisher_identity", name
+                yield "centered_affiliation", address
+                continue
         if (
             len(lines) > 1
             and lines[-1]["bbox"][1] in dates
@@ -1565,6 +1754,117 @@ def author_byline_chars(page: LTPage) -> set[LTChar]:
         pending.append(line)
     flush()
     return selected
+
+
+def author_directory_rows(blocks):
+    """Keep wrapped identifiers and e-mails beside their static badges.
+
+    Addresses can run together with the next name if they are typeset as
+    prose. Require a directory heading, hanging entries, and either at
+    least two ORCIDs or an ORCID accompanied by e-mail in the same block.
+    """
+    headings = []
+    identifiers = []
+    for block in blocks:
+        lines = block.get("lines", ())
+        if not lines or "bbox" not in block:
+            continue
+        text = "\n".join(
+            "".join(s.get("text", "") for s in row.get("spans", ())).strip()
+            for row in lines
+        )
+        x0, top, x1, bottom = block["bbox"]
+        if (
+            len(lines) == 2
+            and len(lines[0].get("spans", ())) == 1
+            and re.fullmatch(
+                r"[A-Z][A-Za-z &.\-]{8,100} (?:Team|Collaboration|Consortium)",
+                text.split("\n")[0],
+            )
+            and re.search(r"\b\d{4,6}\b", text.split("\n")[1])
+            and text.split("\n")[1].count(",") >= 2
+            and all(tuple(l.get("dir", (1, 0))) == (1, 0) for l in lines)
+        ):
+            first, second = (l["bbox"] for l in lines)
+            if (
+                abs(first[0] + first[2] - second[0] - second[2]) < 3
+                and -1 < second[1] - first[3] < 6
+            ):
+                yield "publisher_identity", first
+                yield "source_affiliation", second
+                continue
+        if re.fullmatch(r"ORCID\s*iDs?", text, re.I):
+            identifiers.append((x0, bottom))
+            continue
+        if (
+            3 <= len(lines) <= 8
+            and re.fullmatch(
+                r"e-?mail\s*:\s*[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}",
+                text.split("\n")[-1],
+                re.I,
+            )
+            and re.search(r"\b(University|Institute|Department|School|College)\b", text)
+            and all(tuple(l.get("dir", (1, 0))) == (1, 0) for l in lines)
+        ):
+            # A short end of an affiliation and a mail link can appear
+            # in separate runs beside a fixed vector icon. The preceding
+            # full-width rows may reflow independently of this last row.
+            address, mail = lines[-2]["bbox"], lines[-1]["bbox"]
+            em = mail[3] - mail[1]
+            if (
+                abs(address[1] - mail[1]) < 0.2 * em
+                and 0.7 * em < mail[0] - address[2] < 2.7 * em
+                and all(row["bbox"][3] < mail[1] + 0.12 * em for row in lines[:-2])
+                and _short_postal_suffix(text.split("\n")[-2])
+            ):
+                yield "source_affiliation", (
+                    x0,
+                    top,
+                    x1,
+                    max(row["bbox"][3] for row in lines[:-2]),
+                )
+                yield "publisher_identity", (
+                    address[0],
+                    min(address[1], mail[1]),
+                    mail[2],
+                    bottom,
+                )
+                continue
+        if (
+            len(lines) == 2
+            and any(abs(x0 - x) < 3 and 0 < top - y < 28 for x, y in identifiers)
+            and _ORCID.fullmatch(text.split("\n")[-1].rstrip("/"))
+            and re.fullmatch(
+                r"(?:[A-ZÀ-Þ][\w’'.-]* ){1,5}[A-ZÀ-Þ][\w’'-]+", text.split("\n")[0]
+            )
+            and all(tuple(l.get("dir", (1, 0))) == (1, 0) for l in lines)
+            and abs(lines[0]["bbox"][1] - lines[1]["bbox"][1]) < 2
+            and 2 < lines[1]["bbox"][0] - lines[0]["bbox"][2] < 26
+        ):
+            # The space between the two physical runs contains the badge.
+            # Re-encoding the name and URL with a normal space covers it.
+            yield "publisher_identity", block["bbox"]
+            continue
+        if re.fullmatch(r"(?:Corresponding )?Authors?", text, re.I):
+            headings.append((x0, bottom))
+            continue
+        if len(lines) < 3 or not any(
+            0 <= x0 - x < 24 and -1 <= top - y < 18 for x, y in headings
+        ):
+            continue
+        codes = _ORCID.findall(re.sub(r"\s+", "", text))
+        if (
+            codes
+            and (len(codes) >= 2 or "@" in text)
+            and len(re.findall(r"[−–—-]\s*[A-Z]", text)) >= 2
+            and all(row.get("dir", (1, 0)) == (1, 0) for row in lines)
+            and any(3 < row["bbox"][0] - x0 < 18 for row in lines)
+        ):
+            yield "publisher_identity", (x0, top, x1, bottom)
+
+
+def _short_postal_suffix(text):
+    return bool(re.fullmatch(r"[A-ZÀ-Þ][\w ,.'’\-]{2,28}\.", text) and "," in text)
 
 
 def orcid_list_chars(page: LTPage) -> set[LTChar]:

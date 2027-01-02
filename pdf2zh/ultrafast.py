@@ -113,34 +113,32 @@ class ParagraphPool:
 
     def submit(self, texts, paragraphs, translate, options):
         futures = []
-        for i, (text, paragraph) in enumerate(zip(texts, paragraphs, strict=True)):
-            subset = {}
-            for key, value in options.items():
-                if key in (
-                    "italic_candidates",
-                    "readonly_formula_contexts",
-                    "reference_title_italic_candidates",
-                ):
-                    subset[key] = {0: value[i]} if value and i in value else {}
-                else:
-                    subset[key] = value
+        for text, paragraph, plan in zip(
+            texts, paragraphs, options["plans"], strict=True
+        ):
+            # Formula/style maps use page-wide formula IDs, not paragraph
+            # indices. The request builder selects the markers in each part.
+            subset = dict(options, plans=[plan])
             futures.append(
                 self.executor.submit(
                     copy_context().run, translate, [text], [paragraph], **subset
                 )
             )
-        self.pending.append((tuple(texts), futures))
+        self.pending.append((tuple(texts), futures, paragraphs))
 
     def begin_render(self, check_cancelled):
-        for future in as_completed([f for _, batch in self.pending for f in batch]):
+        for future in as_completed([f for _, batch, _ in self.pending for f in batch]):
             check_cancelled()
             future.result()
         self.collecting = False
 
-    def take(self, texts):
-        source, futures = self.pending.popleft()
+    def take(self, texts, paragraphs):
+        source, futures, original = self.pending.popleft()
         if tuple(texts) != source:
             raise ValueError("Ultrafast page replay changed the paragraph order")
+        for old, new in zip(original, paragraphs, strict=True):
+            new.inline_addresses = old.inline_addresses
+            new.preservation_reason = getattr(old, "preservation_reason", None)
         return [f.result()[0] for f in futures]
 
     def close(self):

@@ -1,8 +1,9 @@
 import logging
 import math
 from asyncio import CancelledError
+from decimal import Decimal
 from io import StringIO
-from typing import Any, Dict, Optional, Sequence, Tuple, cast
+from typing import Any, Dict, Optional, Sequence, cast
 import numpy as np
 
 from pdfminer import settings
@@ -44,8 +45,16 @@ from pdfminer.utils import (
 )
 
 from pdf2zh.codex_errors import CodexExecutionError, CodexOutputError, CodexTimeoutError
+from pdf2zh.formula_geometry import (
+    angle_outline,
+    division_fill,
+    radical_outline,
+    slanted_fill,
+)
+from pdf2zh.glyphs import math_text
 from pdf2zh.source_font import (
     repair_embedded_cff_encoding,
+    repair_letterlike_aliases,
     repair_stix_replacement_mapping,
 )
 from pdf2zh.translator import TranslationAbortedError
@@ -73,6 +82,13 @@ def _page_linewidth(ctm, start, end, linewidth):
     if length == 0 or transformed_length == 0:
         return float(linewidth)
     return float(linewidth) * abs(a * d - b * c) * length / transformed_length
+
+
+def _matrix_operands(*values):
+    """PDF real numbers have no exponent syntax. Retain tiny shear terms."""
+    if len(values) != 6 or not all(math.isfinite(v) for v in values):
+        raise PDFInterpreterError("Invalid PDF transformation matrix")
+    return " ".join(format(Decimal(str(v)), "f") for v in values)
 
 
 def _serialize_pdf_operand(value: Any) -> str:
@@ -202,7 +218,13 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
                     spec = dict_value(spec)
                     self.fontmap[fontid] = self.rsrcmgr.get_font(objid, spec)
                     repair_embedded_cff_encoding(self.fontmap[fontid], spec)
+                    repair_letterlike_aliases(self.fontmap[fontid], spec)
                     repair_stix_replacement_mapping(self.fontmap[fontid], spec)
+                    verified = getattr(self.device, "verified_math_codes", {}).get(
+                        objid
+                    )
+                    if verified:
+                        self.fontmap[fontid]._pdf2zh_verified_codes = verified
                     self.fontmap[fontid].descent = 0  # hack fix descent
                     self.fontid[self.fontmap[fontid]] = fontid
             elif k == "ColorSpace":
@@ -372,7 +394,7 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
         ):
             return
         if (
-            len(self.curpath) not in (4, 5, 6)
+            len(self.curpath) not in (4, 5, 6, 7, 8, 11, 12, 13)
             or self.curpath[0][0] != "m"
             or any(item[0] not in {"m", "l", "h"} for item in self.curpath)
             or sum(item[0] == "m" for item in self.curpath) != 1
@@ -383,21 +405,45 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
             for item in self.curpath
             if item[0] in {"m", "l"}
         ]
-        if len(points) == 5 and all(
+        if len(points) in (5, 7, 12) and all(
             abs(a - b) <= 1e-6 for a, b in zip(points[0], points[-1])
         ):
             points.pop()
+        if black and len(points) == 6 and angle_outline(points):
+            item = getattr(self.device, "cur_item", None)
+            remember = getattr(self.device, "mark_angle_outline", None)
+            if item is not None and callable(remember):
+                self._pending_filled_rule_marker = remember(item, tuple(points))
+            return
+        if black and len(points) == 11 and radical_outline(points):
+            item = getattr(self.device, "cur_item", None)
+            remember = getattr(self.device, "mark_root_outline", None)
+            if item is not None and callable(remember):
+                self._pending_filled_rule_marker = remember(item, tuple(points))
+            return
         if len(points) != 4:
             return
         x0, y0 = min(p[0] for p in points), min(p[1] for p in points)
         x1, y1 = max(p[0] for p in points), max(p[1] for p in points)
+        if black and division_fill(points):
+            item = getattr(self.device, "cur_item", None)
+            remember = getattr(self.device, "mark_division_fill", None)
+            if item is not None and callable(remember):
+                self._pending_filled_rule_marker = remember(item, tuple(points))
+            return
+        if black and slanted_fill(points):
+            item = getattr(self.device, "cur_item", None)
+            remember = getattr(self.device, "mark_sloped_fill", None)
+            if item is not None and callable(remember):
+                self._pending_filled_rule_marker = remember(item, tuple(points))
+            return
         vertical = (
             (black or neutral_ink)
             and 3 <= y1 - y0 <= 26
             and 0.018 * (y1 - y0) <= x1 - x0 <= 0.16 * (y1 - y0)
         )
         if not vertical and not (
-            0.05 <= y1 - y0 <= 2 and x1 - x0 >= max(2.75, 4 * (y1 - y0))
+            0.05 <= y1 - y0 <= 2 and x1 - x0 >= max(1.8, 4 * (y1 - y0))
         ):
             return
         if any(
@@ -411,6 +457,14 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
             item = getattr(self.device, "cur_item", None)
             remember = getattr(self.device, "mark_filled_rule", None)
             if item is not None and callable(remember):
+                self._pending_filled_rule_marker = remember(item, (x0, y0, x1, y1))
+            return
+        if x1 - x0 < 2.75:
+            # Small caption accents need a separate track. They are too
+            # short to promote to fraction bars, table rules or link lines.
+            item = getattr(self.device, "cur_item", None)
+            remember = getattr(self.device, "mark_short_accent", None)
+            if item is not None and black and callable(remember):
                 self._pending_filled_rule_marker = remember(item, (x0, y0, x1, y1))
             return
         underline = getattr(self.device, "mark_printed_address_rule", None)
@@ -532,15 +586,12 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
                 self.device.fontmap = interpreter.fontmap
                 ops_new = self.device.end_figure(xobjid)
                 ctm_inv = np.linalg.inv(np.array(ctm[:4]).reshape(2, 2))
-                np_version = np.__version__
-                if np_version.split(".")[0] >= "2":
-                    pos_inv = -np.asmatrix(ctm[4:]) * ctm_inv
-                else:
-                    pos_inv = -np.mat(ctm[4:]) * ctm_inv
-                a, b, c, d = ctm_inv.reshape(4).tolist()
-                e, f = pos_inv.tolist()[0]
+                pos_inv = -np.asarray(ctm[4:]) @ ctm_inv
+                inverse = _matrix_operands(
+                    *ctm_inv.flatten().tolist(), *pos_inv.tolist()
+                )
                 self.obj_patch[self.xobjmap[xobjid].objid] = (
-                    f"q {ops_base}Q {a} {b} {c} {d} {e} {f} cm {ops_new}"
+                    f"q {ops_base}Q {inverse} cm {ops_new}"
                 )
             except (
                 CancelledError,
@@ -598,8 +649,8 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
             return False
         if inline:
             # Leave arbitrary binary artwork untouched. The unfiltered
-            # stencil is a rule only when a numerator immediately precedes
-            # it and overlaps it in page coordinates.
+            # stencil can be a fraction bar beneath a numerator, or
+            # the roof meeting the raised tip of an actual radical.
             if xobj.get_filters():
                 return False
             previous = getattr(getattr(self.device, "cur_item", None), "_objs", ())
@@ -607,10 +658,19 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
                 return False
             last = previous[-1]
             x, y = apply_matrix_pt(self.ctm, (0, 0.5))
-            if not (
+            numerator = (
                 min(x, x + a) - 0.1 <= (last.x0 + last.x1) / 2 <= max(x, x + a) + 0.1
                 and 0 < last.y0 - y < last.size
-            ):
+            )
+            roof = (
+                math_text(last) == "√"
+                and abs(last.matrix[1]) + abs(last.matrix[2]) < 0.01
+                and 0.32 * last.size < width < 6.4 * last.size
+                and height < 0.10 * last.size
+                and abs(min(x, x + a) - last.x1) < 0.08 * last.size
+                and abs(y - last.y0) < 0.10 * last.size
+            )
+            if not (numerator or roof):
                 return False
             data = xobj.rawdata
         else:
@@ -665,7 +725,7 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
         ops_new = "" if isinstance(ops_result, dict) else ops_result
         # 上面渲染的时候会根据 cropbox 减掉页面偏移得到真实坐标，这里输出的时候需要用 cm 把页面偏移加回来
         self.obj_patch[page.page_xref] = (
-            f"q {ops_base}Q 1 0 0 1 {x0} {y0} cm {ops_new}"  # ops_base 里可能有图，需要让 ops_new 里的文字覆盖在上面，使用 q/Q 重置位置矩阵
+            f"q {ops_base}Q {_matrix_operands(1, 0, 0, 1, x0, y0)} cm {ops_new}"
         )
         for page_xref, translated_ops in deferred_ops.items():
             if page_xref not in self.obj_patch:

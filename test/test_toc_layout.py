@@ -62,6 +62,35 @@ def text(value, text, x, y, size=10):
     return x
 
 
+@pytest.mark.parametrize("case", ["plain", "edge", "order", "heading", "spacing"])
+def test_one_column_supplement_contents_stops_before_body(case):
+    value = converter()
+    text(value, "RESULTS" if case == "heading" else "CONTENTS", 280, 740)
+    for i, label in enumerate(
+        ("SM 1. Main", "A. Setup", "B. Results", "SM 2. Theory", "A. Proof")
+    ):
+        y = 715 - 14 * i
+        text(value, label, 60 if label.startswith("SM") else 90, y)
+        n = ("9", "9", "9", "11", "12")[i]
+        edge = 540
+        if i == 2:
+            if case == "edge":
+                edge = 510
+            if case == "order":
+                n = "8"
+            if case == "spacing":
+                edge = 145
+        text(value, n, edge - 5 * len(n), y)
+    text(value, "SM 1. Main", 270, 640)
+    entries = detect_toc_layout(value.cur_item).entries
+    if case == "plain":
+        assert len(entries) == 5
+        assert [item.x0 for item in entries] == [60, 90, 90, 60, 90]
+        assert all(not item.leaders and item.page_right == 540 for item in entries)
+    else:
+        assert not entries
+
+
 def entry(value, label, number, y, x=60):
     end = text(value, label, x, y)
     for dot_x in np.arange(end + 5, 530 - len(number) * 5, 5):
@@ -226,7 +255,12 @@ def test_render_short_labels_with_fixed_destinations_and_regenerated_leaders():
     value = converter()
     seed(value)
     value._translate_planned_segments = lambda sources, paragraphs, *args, **kwargs: [
-        "Short" if p.region_kind == "toc_entry" else source
+        # Keep a five-character translation while retaining the section ID.
+        (
+            (source[:2] + "New" if source[:1].isdigit() else "Short")
+            if p.region_kind == "toc_entry"
+            else source
+        )
         for source, p in zip(sources, paragraphs)
     ]
     operations = value.receive_layout(value.cur_item)
@@ -236,6 +270,22 @@ def test_render_short_labels_with_fixed_destinations_and_regenerated_leaders():
     assert "/F1 10.000000 Tf 1 0 0 1 520.000000 660.000000 Tm" in operations
     leader_starts = re.findall(r"\[0 2\.500000\] 0 d ([\d.]+) [\d.]+ m", operations)
     assert [float(start) for start in leader_starts] == [87.5, 87.5, 87.5]
+
+
+def test_dropped_section_number_restores_source_label_and_leaders():
+    value = converter()
+    seed(value)
+    problems = []
+    value.preservation_callback = lambda *args: problems.append(args)
+    value._translate_planned_segments = lambda sources, *a, **kw: [
+        "Short" if s == "1 Introduction" else s for s in sources
+    ]
+    ops = value.receive_layout(value.cur_item)
+    assert problems == [(1, 4, "number_mismatch")]
+    assert "60.000000 680.000000 Tm [<31>]" in ops
+    assert "70.000000 680.000000 Tm [<49>]" in ops
+    assert "135.000000 680.000000 Tm [<2e>]" in ops
+    assert ops.count("[0 2.500000] 0 d") == 2
 
 
 @pytest.mark.parametrize("backend", [GoogleTranslator, BingTranslator])
@@ -266,7 +316,8 @@ def test_generic_translator_http_path_keeps_contents_rows_and_formula_geometry(b
     def translated(source):
         requests.append(source)
         formulas = re.findall(r"\{v\d+\}", source)
-        return "Short" + (" " + "".join(formulas) if formulas else "")
+        label = source[:2] + "New" if source[:1].isdigit() else "Short"
+        return label + (" " + "".join(formulas) if formulas else "")
 
     def get(_url, **kwargs):
         if backend is GoogleTranslator:

@@ -223,6 +223,33 @@ def test_native_documents_close_when_a_stage_fails(
     assert not any(event.phase == "complete" for event in progress)
 
 
+@pytest.mark.parametrize("failure_at", [1, 2])
+def test_subset_memory_recovery_restores_both_translated_snapshots(
+    pipeline, monkeypatch, failure_at
+):
+    calls = []
+
+    def partially_rewrite(doc, **kwargs):
+        doc.delete_page(0)
+        calls.append(len(doc))
+        if len(calls) == failure_at:
+            raise MemoryError("injected allocation failure")
+
+    monkeypatch.setattr(pymupdf.Document, "subset_fonts", partially_rewrite)
+    events = []
+    mono, dual = pipeline.run(skip_subset_fonts=False, progress_callback=events.append)
+    assert len(calls) == failure_at
+    assert [event.phase for event in events].count("complete") == 1
+    assert pipeline.finished == [1, 2, 3]
+    assert all(doc.is_closed for doc in pipeline.documents)
+    with pymupdf.open(stream=mono) as dst, pymupdf.open(stream=dual) as paired:
+        assert len(dst) == 3 and len(paired) == 6
+        for i, page in enumerate(dst):
+            assert page.get_drawings()[0]["fill"] == (1, 0, 0)
+            assert page.get_pixmap().samples == paired[2 * i + 1].get_pixmap().samples
+            assert f"Original page {i+1}" in paired[2 * i].get_text()
+
+
 def test_converter_cancellation_is_not_swallowed_by_styled_fallback():
     device = converter.TranslateConverter.__new__(converter.TranslateConverter)
     device._flow_token_counter = 0

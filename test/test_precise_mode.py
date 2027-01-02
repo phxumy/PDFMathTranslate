@@ -1,7 +1,6 @@
 """Exercise the Precise job protocol without network or the optional Next runtime."""
 
 from asyncio import CancelledError
-from pathlib import Path
 import sys
 from threading import Event
 from types import SimpleNamespace
@@ -84,6 +83,35 @@ def test_precise_provider_failure_is_terminal(fixture_worker, monkeypatch):
         translate_stream(
             source, pages=[1], mode="precise", service="codex", lang_out="zh"
         )
+
+
+def test_precise_rejects_changed_data_without_inventing_page_coordinates(
+    fixture_worker, monkeypatch
+):
+    source, path = fixture_worker
+    path.write_text(
+        WORKER.replace('"hello"', '"Dose 2.5 {v0}"').replace(
+            '"你好"', '"Dose 2.5 {v0}"'
+        ),
+        encoding="utf8",
+    )
+    monkeypatch.setattr(
+        precise,
+        "create_translation_service",
+        lambda *args: SimpleNamespace(
+            name="fixture", translate=lambda text: "剂量 3.5 {v0}"
+        ),
+    )
+    progress = []
+    translate_stream(
+        source,
+        pages=[1],
+        mode="precise",
+        service="fixture",
+        lang_out="zh",
+        progress_callback=progress.append,
+    )
+    assert progress[-1].preserved == ((None, 1, "number_mismatch"),)
 
 
 def test_precise_cancellation_terminates_worker(fixture_worker, monkeypatch):

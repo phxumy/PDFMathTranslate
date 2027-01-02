@@ -4,11 +4,20 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from dataclasses import dataclass
 
 import pymupdf
 
 from pdf2zh.identity_layout import is_marked_byline
 from pdf2zh.precise_links import restore_precise_links
+
+
+@dataclass(frozen=True)
+class FastRepair:
+    """Preservation notices follow only the Fast pages actually imported."""
+
+    pdf: bytes
+    preserved: tuple[tuple[int, int, str], ...]
 
 
 def _canonical_cmap(data):
@@ -332,6 +341,7 @@ def pages_to_repair(stream, mono, selected):
 
 def _replace_overprints(source, mono, dual, alternative, issues):
     """Replace only demonstrably improved pages, keeping the side-by-side layout."""
+    replaced = set()
     with pymupdf.open(stream=alternative) as fixed:
         if len(source) != len(fixed) or len(mono) != len(dual):
             raise ValueError("精细排版复核时，候选页数与源文件不一致。")
@@ -357,10 +367,12 @@ def _replace_overprints(source, mono, dual, alternative, issues):
             pair.show_pdf_page(single.rect, source, i)
             offset = single.rect.width
             pair.show_pdf_page(single.rect + (offset, 0, offset, 0), fixed, i)
+            replaced.add(i)
+    return replaced
 
 
 def finish_precise_outputs(
-    stream, outputs, translations, alternative=None, issues=None
+    stream, outputs, translations, alternative=None, issues=None, *, on_preserve=None
 ):
     """Apply identical layout changes to the two matching translated streams."""
     with (
@@ -389,7 +401,16 @@ def finish_precise_outputs(
                     mono.update_stream(ref, fitted)
                     dual.update_stream(copies[0], fitted)
         if alternative and issues:
-            _replace_overprints(source, mono, dual, alternative, issues)
+            repair = (
+                alternative
+                if isinstance(alternative, FastRepair)
+                else FastRepair(alternative, ())
+            )
+            replaced = _replace_overprints(source, mono, dual, repair.pdf, issues)
+            if on_preserve:
+                for page, paragraph, reason in repair.preserved:
+                    if page - 1 in replaced:
+                        on_preserve(page, paragraph, reason)
         for doc in (mono, dual):
             _fix_cjk_text(doc)
         restore_precise_links(source, mono, dual)

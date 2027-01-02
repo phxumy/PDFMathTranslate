@@ -58,6 +58,12 @@ Quick start:
 3. Upload a PDF, choose languages and pages, then click **Translate**.
 4. Under **关于与更新**, use **检查更新** and **下载并安装更新** for future releases. Your account, settings and translation cache are retained.
 
+### New in v1.9.11-codex.8
+
+Fast now groups the glyphs, rules and graphics of an equation before translating the surrounding text. It checks the returned text and cached results for changes to protected content, then lays out whole lines around neighbouring material. If a passage cannot be placed reliably, Fast can keep it in its original position and flag the passage for review. Check the translation history and compare the bilingual pages, especially for scans and equations.
+
+This release also improves multi-column reading order, table headings, code listings, references and PDF links. It keeps the bundled Codex CLI at 0.180.0. Existing PDFs are unchanged. See the [release notes](packaging/RELEASE_NOTES.md), [page architecture](docs/PDF_ARCHITECTURE_zh-CN.md) and [offline regression guide](docs/PDF_REGRESSION_zh-CN.md).
+
 ### New in v1.9.11-codex.7.9
 
 The desktop translator keeps fraction bars, roots, accents, inline images and multi-pass equations with their original symbols. It also handles more multi-column paragraph breaks, author affiliations and reference titles. Additional checks flag missing mathematical operators, changed measurements and broken links. The Windows installer upgrades the bundled [Codex CLI to 0.180.0](https://github.com/openai/codex/releases/tag/rust-v0.180.0). See [release notes](packaging/RELEASE_NOTES.md) and [current model IDs](#codex-models).
@@ -135,7 +141,7 @@ for account and sign-in details.
 
 ### Codex fields and model IDs (checked December 29, 2026)
 
-These settings apply to the Codex service in desktop release `v1.9.11-codex.7.9`. The program passes an explicit model ID unchanged to `codex exec --model`; it has no model-name allowlist or automatic model substitution.
+These settings apply to the Codex service in desktop release `v1.9.11-codex.8`. The program passes an explicit model ID unchanged to `codex exec --model`. It has no model-name allowlist or automatic model substitution.
 
 Starting with codex.7.2, the bundled CLI uses independent credentials under `%USERPROFILE%\.config\PDFMathTranslate\codex`, including when `CODEX_BIN` explicitly points to the bundled executable. Login, logout, account/model queries, and translation all use this scope; inherited OpenAI credentials are not reused. Upgrading requires signing in once, without copying or modifying personal Codex credentials. An external CLI selected by the user retains its existing `CODEX_HOME` and credential store. The account panel displays email, plan, quota remaining percentages and reset times from the official account RPCs when available. Failed queries show unavailable, and API-key billing balances are not supplied by this interface. Separate sign-ins do not create extra account quota.
 

@@ -38,8 +38,27 @@ def _arguments():
         help="Dedicated regression cache, never the desktop database",
     )
     parser.add_argument("--allow-model-requests", required=True, action="store_true")
+    parser.add_argument(
+        "--evaluate-blind",
+        action="store_true",
+        help="Evaluate the entire locked blind cohort once with a fresh cache",
+    )
     args = parser.parse_args()
     cases = json.loads(args.manifest.read_text(encoding="utf-8-sig"))
+    if any(row.get("unseen") or row.get("cohort") == "blind" for row in cases):
+        if not args.evaluate_blind or args.case or args.cache:
+            parser.error(
+                "Use --evaluate-blind without --case or --cache for a blind run"
+            )
+        from pdf_benchmark import locked_cohort
+
+        locked = locked_cohort(
+            args.manifest.resolve().parents[1], "blind", check_files=True
+        )
+        if cases != list(locked.values()):
+            parser.error("Blind evaluation requires the complete locked manifest")
+    elif args.evaluate_blind:
+        parser.error("Expected a locked blind cohort")
     keys = {c["id"] for c in cases}
     if not cases or len(keys) != len(cases) or not set(args.case) <= keys:
         parser.error("Unknown, duplicate or missing case ID")
@@ -110,6 +129,11 @@ def main():
                 data = Path(case["source"]).read_bytes()
                 if hashlib.sha256(data).hexdigest() != case["source_sha256"]:
                     raise ValueError("Input changed after preflight")
+                recoveries = []
+
+                def record_preservations(event):
+                    recoveries[:] = getattr(event, "preserved", ())
+
                 pair = translate_stream(
                     data,
                     lang_in=case.get("language", "en"),
@@ -120,18 +144,26 @@ def main():
                     mode=case["mode"],
                     model=model,
                     cancellation_event=cancelled,
+                    progress_callback=record_preservations,
                 )
                 for kind, payload in zip(("mono", "dual"), pair, strict=True):
                     case[kind] = f"{key}-{kind}.pdf"
                     (output / case[kind]).write_bytes(payload)
                 result = check_case(case, output)
+                result["preserved"] = recoveries
+                case["preserved"] = recoveries
                 completed.append(case)
             except KeyboardInterrupt:
                 cancelled.set()
                 raise
             except Exception as exc:
                 # Keep independent papers running and report every failure.
-                result = {"id": key, "failures": [safe_error(exc)[:800]], "pages": []}
+                result = {
+                    "id": key,
+                    "failures": [safe_error(exc)[:800]],
+                    "review": [],
+                    "pages": [],
+                }
             result["version"] = APP_VERSION
             report.append(result)
             _write(output / "report.json", report)

@@ -622,7 +622,55 @@ def find_reference_markers(
             continue
         if priority.get(marker.kind, 0) > priority.get(selected[overlap_index].kind, 0):
             selected[overlap_index] = marker
-    return tuple(sorted(selected, key=lambda item: (item.start, item.end)))
+    ordered = sorted(selected, key=lambda item: (item.start, item.end))
+    # A raised endnote label and its opening equation can be painted as
+    # one object. Never split that object. Recover its role only when it
+    # fills exactly one hole between two real references and introduces
+    # a complete explanatory sentence.
+    recovered = []
+    for position, (left, right) in enumerate(zip(ordered, ordered[1:])):
+        if (
+            not formula_texts
+            or left.prefix
+            or right.prefix
+            or left.number is None
+            or right.number != left.number + 2
+            or left.kind != right.kind
+        ):
+            continue
+        for match in _FORMULA_RE.finditer(text, left.end, right.start):
+            try:
+                label = formula_texts[int(_compact_digits(match[1]))]
+            except (ValueError, IndexError, TypeError):
+                continue
+            opening = re.match(r"^(\d{1,3})(?=[|√∑∫(〈⟨])", label.strip())
+            if not opening or int(opening[1]) != left.number + 1:
+                continue
+            lead = text[left.start : match.start()].rstrip()
+            end = (
+                ordered[position + 2].start
+                if position + 2 < len(ordered)
+                else len(text)
+            )
+            if (
+                lead.endswith(".")
+                and reference_entry_score(lead) >= 3
+                and reference_entry_score(text[right.start : end]) >= 3
+                and is_explanatory_reference_note(text[match.start() : right.start])
+            ):
+                recovered.append(
+                    ReferenceMarker(
+                        match.start(),
+                        match.end(),
+                        opening[1],
+                        left.number + 1,
+                        "",
+                        "formula-note",
+                        match[0],
+                    )
+                )
+                break
+    return tuple(sorted(ordered + recovered, key=lambda item: item.start))
 
 
 def is_explanatory_reference_note(text: str) -> bool:
@@ -673,7 +721,7 @@ def is_explanatory_reference_note(text: str) -> bool:
             r"We (?:use|assume|have|neglect|define|take|find|obtain|note|emphasize)|"
             r"(?:A|An) (?=[^.!?]{5,90}\b(?:is|can be|has been)\s+"
             r"(?:parametri[sz]ed|specified|defined|obtained|constructed|determined)\b)|"
-            r"\{v\d+\} (?:is|was|represents|denotes|corresponds to)|"
+            r"\{v\d+\} (?:is|was|can be|represents|denotes|corresponds to)|"
             r"The (?=[^.!?]{3,110}\b(?:is|was|can|are|has)\b))\b",
             compact,
         )
@@ -1862,6 +1910,20 @@ class DocumentTranslationPolicy:
             if journal_rows:
                 return SegmentPlan(segment, journal_rows)
 
+        if segment.region_kind == "publication_dates":
+            event = re.fullmatch(
+                r"(.+\d{1,4},\s*[A-Z]?\d{3,10}\s*[—–-]\s*)"
+                r"(Published(?: online)?\s+\d{1,2}\s+[A-Za-z]+\s+\d{4})\s*",
+                text,
+            )
+            if event:
+                return SegmentPlan(
+                    segment,
+                    (
+                        SegmentPart(ROLE_PRESERVE, event[1]),
+                        SegmentPart(ROLE_TRANSLATE, event[2]),
+                    ),
+                )
         if segment.region_kind == "centered_affiliation":
             return SegmentPlan(segment, (SegmentPart(ROLE_AFFILIATION, text),))
 
@@ -2279,9 +2341,13 @@ class DocumentTranslationPolicy:
                     else region.end
                 )
                 entry = text[marker.start : next_start]
-                if is_explanatory_reference_note(text[marker.end : next_start]):
+                if marker.kind == "formula-note" or is_explanatory_reference_note(
+                    text[marker.end : next_start]
+                ):
                     body_start = marker.end
-                    if re.fullmatch(r"\d{1,4}\.", text[marker.start : marker.end]):
+                    if marker.kind == "formula-note" or re.fullmatch(
+                        r"\d{1,4}\.", text[marker.start : marker.end]
+                    ):
                         # Translators strip a leading blank. Keep the source
                         # separator with the numbered label, as in an ordinary
                         # reference, so the first translated word stays clear.

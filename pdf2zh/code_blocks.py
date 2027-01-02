@@ -221,6 +221,83 @@ def _wrapped_schema_fields(header: str, data: str) -> bool:
     )
 
 
+def _isolated_program(block):
+    """Protect short monospace examples surrounded by explanatory prose.
+
+    Match a complete assignment with a call, or several statements in a
+    homogeneous code block. Parsing never evaluates the source. Bare
+    equations and snippets embedded in a sentence do not qualify.
+    """
+    lines = block.get("lines", ())
+    if not 1 <= len(lines) <= 220 or not all(
+        tuple(line.get("dir", (1, 0))) == (1, 0)
+        and line.get("spans")
+        and all(_CODE_FONT_RE.search(s.get("font", "")) for s in line["spans"])
+        for line in lines
+    ):
+        return False
+    rows = ["".join(s.get("text", "") for s in line["spans"]) for line in lines]
+    if sum(map(len, rows)) > 16000:
+        return False
+    text = "\n".join(rows).strip()
+    if not re.search(r"(?<![<>!])=(?!=)|^from\s+\w+\s+import\b", text):
+        return False
+    if (
+        len(rows) >= 3
+        and re.match(r"^(?:def\s+\w+\s*\(|(?:from\s+\S+\s+)?import\s+)", text)
+        and sum(_statement_evidence(row.strip())[0] for row in rows if len(row) < 1000)
+        >= 3
+        and re.search(r"^\s*\w+\s*=\s*\w", text, re.M)
+    ):
+        return True
+    if re.match(r"^print\s+\w+\s*\n", text) and re.search(
+        r"\b(?:dtype|type|shape)\s*=", text
+    ):
+        return True
+    try:
+        nodes = ast.parse(text).body
+    except (SyntaxError, ValueError, RecursionError):
+        nodes = []
+    if (
+        nodes
+        and all(
+            isinstance(n, (ast.Assign, ast.AugAssign, ast.ImportFrom, ast.Expr))
+            for n in nodes
+        )
+        and any(
+            isinstance(n, ast.Assign)
+            and any(
+                isinstance(call, ast.Call)
+                and (
+                    isinstance(call.func, ast.Attribute)
+                    or isinstance(call.func, ast.Name)
+                    and len(call.func.id) > 2
+                    and call.func.id not in _MATH_CALLS
+                )
+                for call in ast.walk(n)
+            )
+            for n in nodes
+        )
+    ):
+        return True
+    if nodes:
+        # A parsed expression without a program-specific call, e.g.
+        # max(x, y), must not qualify merely because it has a comma.
+        return False
+    # A listing's indentation or assignment operator may have been
+    # emitted as several independent text lines. Require code syntax
+    # in addition to an assignment and a balanced call.
+    flat = " ".join(s.strip() for s in rows)
+    return bool(
+        re.match(r"^(?:\w+\s*,\s*)*\w+\s*=\s*", flat)
+        and (re.search(r"\.\w+\s*\(", flat) or re.search(r"\w{3,}\([^()]*,", flat))
+        and flat.count("(") == flat.count(")")
+        and not re.search(
+            r"\b[A-Za-z]{3,}\s+[A-Za-z]{3,}\s+[A-Za-z]{3,}\b", flat.split("#")[0]
+        )
+    )
+
+
 def source_listing_rects(page):
     """Protect validated calls including a possible continuation across columns."""
     if page.rotation:
@@ -228,6 +305,30 @@ def source_listing_rects(page):
     blocks = page.get_text("blocks", flags=0)
     found = []
     height = page.rect.height
+    if any("=" in b[4] for b in blocks):
+        candidates = page.get_text("dict", flags=0)["blocks"]
+        examples = [b for b in candidates if _isolated_program(b)]
+        for group in candidates:
+            x0, top, x1, bottom = group["bbox"]
+            rows = group.get("lines", ())
+            if group in examples or (
+                len(rows) == 1
+                and rows[0].get("spans")
+                and tuple(rows[0].get("dir", (1, 0))) == (1, 0)
+                and all(
+                    _CODE_FONT_RE.search(s.get("font", "")) for s in rows[0]["spans"]
+                )
+                and re.fullmatch(
+                    r"[A-Za-z_]\w{2,}\s*=\s*\d+(?:\.\d+)?",
+                    "".join(s["text"] for s in rows[0]["spans"]).strip(),
+                )
+                and sum(
+                    abs(item["bbox"][0] - x0) < 1.5 and abs(item["bbox"][1] - top) < 130
+                    for item in examples
+                )
+                >= 2
+            ):
+                found.append((x0, height - bottom, x1, height - top))
     if any(block[4].lstrip().startswith("> ") or "<-" in block[4] for block in blocks):
         previous = None
         for block in page.get_text("dict", flags=0)["blocks"]:

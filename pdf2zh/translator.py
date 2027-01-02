@@ -9,7 +9,6 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 import unicodedata
@@ -1307,9 +1306,31 @@ class ScientificTranslator(BaseTranslator):
             raise TranslationAbortedError("Translation cancelled.")
 
     @staticmethod
+    def _quantum_terminology(texts):
+        """Share the same vocabulary for headings, prose and cited titles."""
+        context = re.sub(r"(?<=[a-z])-\s+(?=[a-z])", "", " ".join(texts))
+        hints = []
+        if re.search(r"\b(?:holonomic|holonomy|holonomies|NHQC)\b", context, re.I):
+            hints.append(
+                "In quantum computing, translate holonomic as 和乐 and holonomy "
+                "as 和乐变换. Use 非绝热和乐量子计算 for NHQC and distinguish "
+                "ordinary geometric gates (几何量子门)."
+            )
+        if re.search(r"\b(?:qubit|gate)s?\b", context, re.I):
+            if re.search(r"\bparametric(?:ally)?\b", context, re.I):
+                hints.append("Use 参量 for parametric activation, gates or modulation.")
+            if re.search(r"\binfidelit(?:y|ies)\b", context, re.I):
+                hints.append(
+                    "Keep fidelity (保真度) and infidelity (不保真度) distinct."
+                )
+        return " ".join(hints)
+
+    @staticmethod
     def _scientific_fidelity_hint(texts=()) -> str:
         context = " ".join(texts)
         terms = []
+        if vocabulary := ScientificTranslator._quantum_terminology([context]):
+            terms.append(vocabulary)
         if re.search(r"[А-Яа-яЁё]{3,}", context):
             terms.append(
                 "Keep a Cyrillic name or its transliteration whole. Never join a "
@@ -1347,7 +1368,8 @@ class ScientificTranslator(BaseTranslator):
                 "Keep the circuit-family names fluxonium and transmon in Latin letters "
                 "throughout prose, captions and headings. A flux qubit is 磁通量子比特, "
                 "a flux quantum is 磁通量子, and a fluxonium qubit is fluxonium 量子比特. "
-                "Retain distinct physical meanings in the same sentence."
+                "Distinguish dephasing (退相位) from decoherence (退相干). A flux "
+                "sweet spot is a 磁通甜点, a bias point, not a frequency offset."
             )
         if re.search(r"\bairbridges?\b", context, re.I) and re.search(
             r"\b(?:CPW|resonators?|microwave|transmission line)\b", context, re.I
@@ -1811,6 +1833,18 @@ class ScientificTranslator(BaseTranslator):
                 "source order and preserve their temporal relation. Never swap "
                 "the numbers or attach a token to another unit. "
             )
+        if any(
+            re.search(
+                r"[=≈∼≃≡<>≤≥≲≳]\s*(?:[+−-]?\d+(?:\.\d+)?)?$", item["unicode_formula"]
+            )
+            for context in formula_contexts
+            for item in context
+        ):
+            completeness_requirement += (
+                "A token may already include a relation or the value. Keep the following "
+                "visible number and unit adjacent. Never insert a second relation, "
+                "including 为 or 等于, between these parts. "
+            )
         if any(re.search(r"\biterate\s+\{v\d+\}\s+satisfying\b", s) for s in texts):
             completeness_requirement += (
                 "In an optimization step, 'iterate' before a variable is a noun "
@@ -2119,6 +2153,8 @@ class ScientificTranslator(BaseTranslator):
     @staticmethod
     def _reference_semantic_context(texts: list[str]) -> str:
         contexts = []
+        if vocabulary := ScientificTranslator._quantum_terminology(texts):
+            contexts.append(vocabulary + "\n\n")
         if any(
             re.search(
                 r"\bgenus\s+[A-Za-z]+\s+[A-Za-z]+.+\b[a-z]+idae,\s+[a-z]+inae\)",
@@ -3181,14 +3217,12 @@ class ScientificTranslator(BaseTranslator):
                         [texts[i]], [contexts[i]], strict=True
                     )[0]
                     accepted = self._accepted_annotation(texts[i], retry, contexts[i])
-                if accepted is None:
-                    raise self._incomplete_translation_error(texts[i], i)
-                else:
+                if accepted is not None:
                     results[i] = accepted
                     self.cache.set(
                         self._annotation_cache_key(texts[i], contexts[i]), accepted
                     )
-        return results
+        return self._complete_batch(texts, results)
 
     def translate_batch_with_formula_contexts(
         self,
@@ -3374,17 +3408,14 @@ class ScientificTranslator(BaseTranslator):
                     )
 
                 if accepted is None:
-                    raise self._incomplete_translation_error(source, original_index)
+                    continue
                 results[original_index] = accepted
                 self.cache.set(
                     self._formula_context_cache_key(source, context),
                     accepted,
                 )
 
-        return [
-            source if target is None else target
-            for source, target in zip(texts, results, strict=True)
-        ]
+        return self._complete_batch(texts, results)
 
     def translate_continuation_fragments(
         self,
@@ -5119,6 +5150,19 @@ class ScientificTranslator(BaseTranslator):
         return self._run_single_translation(text)
 
     @staticmethod
+    def _complete_batch(sources, results):
+        """Keep validated siblings available to a PDF consumer with source geometry.
+
+        Direct callers still receive a validation error for an incomplete batch.
+        An invalid translation never goes into the cache as successful prose.
+        """
+        for i, (source, result) in enumerate(zip(sources, results, strict=True)):
+            if result is None:
+                error = ScientificTranslator._incomplete_translation_error(source, i)
+                raise error.attach_results(sources, results)
+        return results
+
+    @staticmethod
     def _incomplete_translation_error(
         source: str, index: int = 0
     ) -> CodexTranslationValidationError:
@@ -5276,14 +5320,11 @@ class ScientificTranslator(BaseTranslator):
                         source_text, ignore_cache=ignore_cache
                     )
                 if accepted is None:
-                    raise self._incomplete_translation_error(source_text, original_idx)
+                    continue
                 results[original_idx] = accepted
                 self.cache.set(self._prose_cache_key(source_text), accepted)
 
-        return [
-            text if result is None else result
-            for text, result in zip(texts, results, strict=True)
-        ]
+        return self._complete_batch(texts, results)
 
     @classmethod
     def _reference_cache_key(cls, entry: str, cache_context: str = "") -> str:
@@ -6721,6 +6762,16 @@ class ScientificTranslator(BaseTranslator):
         # Normalize only numeric range typography for this read-only check;
         # the original entry and its PDF glyphs are never rewritten.
         remaining = re.sub(r"(?<=\d)\s*[−‒–—]\s*(?=\d)", "-", remaining)
+        # Two abbreviated container words, the volume, a complete page
+        # range and the year provide a boundary even if the leading
+        # abbreviation is longer than four letters.
+        locator = re.fullmatch(
+            r"[A-Z][a-z]{4,7}\.\s+[A-Z][a-z]{1,3}\.\s+"
+            r"\d{1,4},\s*(\d{1,6})-(\d{1,6})\s+\((?:18|19|20)\d{2}\)\.?",
+            remaining,
+        )
+        if locator and int(locator[1]) < int(locator[2]):
+            return True
         if re.fullmatch(
             r"Laser Pho(?:-\s*)?ton\. Rev\. \d{1,3},\s*\d{2,7}(?:-\d{2,7})? \((?:19|20)\d{2}\)\.?",
             remaining,
@@ -7675,7 +7726,7 @@ class ScientificTranslator(BaseTranslator):
                         )
                     )
                 if not is_valid and known_titles:
-                    raise self._incomplete_translation_error(entry, entry_idx)
+                    continue
                 results[entry_idx] = translated_entry
                 if is_valid:
                     self.cache.set(
@@ -7706,10 +7757,7 @@ class ScientificTranslator(BaseTranslator):
                         entry_idx + 1,
                     )
 
-        return [
-            entry if result is None else result
-            for entry, result in zip(entries, results)
-        ]
+        return self._complete_batch(entries, results)
 
     def translate_reference_entry(
         self,

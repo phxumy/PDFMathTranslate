@@ -142,8 +142,25 @@ _OUTLINES = {
         "483f015ddb4ee1793ee94026": "≫",
         "5cecb7648664c1d580ee47b8": "≪",
         "fed10c8f3e90cef85f59aa43": "ˆ",
+        "a6f5de422ff6f71d972e7a54": "≃",
+    },
+    ("EuclidMathTwo", 1000): {
+        "0eea523d9ad7a9168cd80a64": "≲",
+        "6d07421111ca8cdcfb246162": "≳",
+    },
+    ("EuclidSymbol-Italic", 1000): {
+        "65d2b394f3ff0c1697e67e4f": "α",
+        "80de5efa5db3fd1028d9f0a4": "δ",
+        "621d4c564820033eff8bced2": "λ",
+        "54894b2c4941c87fc35eaaa4": "μ",
     },
     ("EuclidSymbol", 1000): {
+        "92c909e97961475d5222cbba": "−",
+        "37b28f6ae75514559e41a848": "Δ",
+        "8731d3729f1f716f9cff72ea": "Φ",
+        "604cc48f2615c44ae5b55b46": "Σ",
+        "07f951e357445e0da955ac39": "°",
+        "a2aff39ebed94e332b82e8cb": "×",
         "016de36df2571c420611c8b7": "Π",
         "44ddbad9c2da46bba132d3d5": "↑",
         "96b488a9211d17a9e9e80bb2": "∠",
@@ -271,6 +288,15 @@ def _existing(data, width):
     return dict(values)
 
 
+# A valid Unicode character can itself be a spurious extraction label.
+# Permit only the exact legacy label paired with a verified outline. Never
+# infer a micro prefix from the letter m or from adjacent digits alone.
+_PRESENTATION_LABELS = {
+    "EuclidSymbol-Italic": {"α": "a", "δ": "d", "λ": "l", "μ": "m"},
+    "EuclidSymbol": {"Δ": "D", "Φ": "F", "Σ": "S", "×": "´", "−": "-"},
+}
+
+
 def _lookup(face, program, cids, existing):
     if (
         not program
@@ -300,12 +326,14 @@ def _lookup(face, program, cids, existing):
         )
     )
     result = {}
+    aliases = _PRESENTATION_LABELS.get(face, {})
     limit = min(len(cids), len(loc) - 1) if isinstance(cids, range) else len(cids)
     for cid in range(limit):
         prior = existing.get(cid, "")
-        if prior and not (
+        protected = prior and not (
             prior == "\ufffd" or len(prior) == 1 and 0xE000 <= ord(prior) <= 0xF8FF
-        ):
+        )
+        if protected and prior not in aliases.values():
             continue
         gid = cids[cid]
         if not 0 < gid < len(loc) - 1:
@@ -317,7 +345,9 @@ def _lookup(face, program, cids, existing):
             result[cid] = " "
         elif 0 <= a < z <= len(data) and z - a <= 65536:
             digest = hashlib.sha256(data[a:z]).hexdigest()[:24]
-            if digest in known:
+            if digest in known and (
+                not protected or aliases.get(known[digest]) == prior
+            ):
                 result[cid] = known[digest]
     return result
 
@@ -370,7 +400,7 @@ def _complete_math_surrogates(program, original, cids):
     return pre + b"beginbfchar" + updated + b"endbfchar" + post
 
 
-def _updated_map(document, xref, face):
+def _updated_map(document, xref, face, *, changes_only=False):
     width = _encoding(document, xref)
     if not width:
         return None
@@ -383,6 +413,8 @@ def _updated_map(document, xref, face):
     elif kind == "xref":
         data = _stream(document, ref)
         if width == 2 and face == "CambriaMath" and data and b"<D835>" in data.upper():
+            if changes_only:
+                return None
             return _complete_math_surrogates(
                 document.extract_font(xref)[-1], data, cids
             )
@@ -394,6 +426,8 @@ def _updated_map(document, xref, face):
     extra = _lookup(face, document.extract_font(xref)[-1], cids, original)
     if not extra:
         return None
+    if changes_only:
+        return extra
     table = original | extra
     entries = [
         f"<{cid:0{2*width}X}> <{value.encode('utf-16-be').hex().upper()}>"
@@ -413,13 +447,13 @@ def _updated_map(document, xref, face):
     ).encode("ascii")
 
 
-def restore_verified_ttf(document, xref, name):
-    """Repair only absent/private Unicode destinations, leaving artwork intact."""
+def verified_ttf_map(document, xref, name, *, changes_only=False):
+    """Return a repaired CMap, or only independently certified glyphs for context."""
     face = re.sub(r"\d+$", "", name.split("+")[-1])
     if not any(key[0] == face for key in _OUTLINES):
         return
     try:
-        new = _updated_map(document, xref, face)
+        return _updated_map(document, xref, face, changes_only=changes_only)
     except (
         ValueError,
         IndexError,
@@ -433,6 +467,11 @@ def restore_verified_ttf(document, xref, name):
         EOFError,
     ):
         return
+
+
+def restore_verified_ttf(document, xref, name):
+    """Repair verified Unicode destinations, leaving artwork intact."""
+    new = verified_ttf_map(document, xref, name)
     if new:
         target = document.get_new_xref()
         document.update_object(target, "<<>>")

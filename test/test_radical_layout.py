@@ -37,6 +37,34 @@ def test_out_of_order_radical_keeps_original_number_and_geometry():
     assert lines[0] == lines[1]
 
 
+@pytest.mark.parametrize("space", ["", " ", "  "])
+def test_root_without_closing_delimiter_can_use_certified_elevated_outline(space):
+    left, number, right = radical()
+    left[1].get_text = lambda: "‾"
+    right[0].get_text = lambda: "√"
+    source = [f"State {{v0}}2{space}{{v1}}."]
+    runs = [left, right[:1]]
+    _merge_split_radical_numbers(source, runs, [[], []], [0, 0], [[number]])
+    assert source == ["State {v0}."]
+    assert runs[0] == left + [number] + right[:1]
+
+
+@pytest.mark.parametrize("change", ["unsupported", "overhang", "different_row"])
+def test_root_without_baseline_evidence_requires_matching_roof_and_digit(change):
+    left, number, right = radical()
+    left[1].get_text = lambda: "‾"
+    right[0].get_text = lambda: "√"
+    if change == "unsupported":
+        right[0].get_text = lambda: "p"
+    elif change == "overhang":
+        left[1].x1 -= 2
+    else:
+        number.y0 -= 12
+    text = ["{v0}2 {v1}"]
+    _merge_split_radical_numbers(text, [left, right[:1]], [[], []], [0, 0], [[number]])
+    assert text == ["{v0}2 {v1}"]
+
+
 @pytest.mark.parametrize(
     "change",
     [

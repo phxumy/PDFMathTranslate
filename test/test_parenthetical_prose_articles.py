@@ -50,3 +50,24 @@ def test_variables_functions_protected_regions_and_scripts_are_not_articles():
         assert text == "Frequency error {v0}" + phrase
         assert "".join(char.get_text() for char in formula) == "ϵ(a"
         assert prose == []
+
+
+def test_parenthesis_before_an_estimate_can_be_a_separate_run():
+    for font, tail, release_word in (
+        ("Times-Roman", " uncertainty of 0{v1}", True),
+        ("CMMI10", " uncertainty of 0{v1}", False),
+        ("Times-Roman", " uncertainty of x)", False),
+        ("Times-Roman", " plus 0{v1}", False),
+    ):
+        formulas = [
+            run("(an", x=20, y=100, font=font, size=10),
+            run(".57±0.03%)", x=140, y=100, font="Times-Roman", size=10),
+        ]
+        prose = [[]]
+        text = ["Measured 99% {v0}" + tail]
+        _release_parenthetical_prose_articles(text, formulas, [0, 0], prose)
+        assert text == ["Measured 99% {v0}" + (" an" if release_word else "") + tail]
+        assert "".join(c.get_text() for c in formulas[0]) == (
+            "(" if release_word else "(an"
+        )
+        assert "".join(c.get_text() for c in prose[0]) == ("an" if release_word else "")

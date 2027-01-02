@@ -14,6 +14,40 @@ import uuid
 
 current_task = ContextVar("pdf2zh_history_task", default=None)
 
+PRESERVATION_REASONS = {
+    "empty_translation": "译文为空",
+    "invalid_control": "内部标记损坏",
+    "identifier_mismatch": "专名、链接或标识符发生变化",
+    "formula_mismatch": "公式缺失、重复或顺序异常",
+    "unknown_formula": "公式编号超出本页范围",
+    "empty_formula": "公式没有可用字形",
+    "duplicate_formula": "公式重复使用",
+    "duplicate_artwork": "公式图形重复使用",
+    "detached_artwork": "公式与原始图形脱离",
+    "number_mismatch": "数值或日期发生变化",
+    "citation_mismatch": "引文编号发生变化",
+    "measurement_mismatch": "数值与单位不匹配",
+    "continuation_mismatch": "跨栏或跨页标记损坏",
+    "validation_failed": "重试后仍未通过译文完整性检查",
+    "unavailable_glyph": "目标字体缺少字形",
+    "linked_source": "与另一处保留的原文共用字形",
+    "layout_collision": "排版会越界或覆盖其他内容",
+    "invalid_geometry": "段落尺寸异常",
+    "excessive_shrink": "排版后文字过小",
+    "unmasked_scan": "扫描页上的原文无法安全遮盖，已保留整页",
+}
+
+
+def preserved_count(records):
+    """Describe whole-page scan fallbacks separately from recovered paragraphs."""
+    scans = sum(reason == "unmasked_scan" for _, _, reason in records)
+    parts = []
+    if scans:
+        parts.append(f"{scans} 个扫描页")
+    if len(records) > scans:
+        parts.append(f"{len(records)-scans} 段")
+    return "、".join(parts)
+
 
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -283,6 +317,19 @@ class TaskRecorder:
     def progress(self, event):
         from dataclasses import asdict
 
+        previous = len(self.last_progress.get("preserved", ()))
+        for page, paragraph, reason in event.preserved[previous:]:
+            if page is None:
+                location = f"Precise 请求 {paragraph}"
+            elif reason == "unmasked_scan":
+                location = f"第 {page} 页"
+            else:
+                location = f"第 {page} 页第 {paragraph} 段"
+            self.store.event(
+                self.id,
+                "preserved",
+                f"{location}保留原文，请复核（{PRESERVATION_REASONS.get(reason, reason)}）",
+            )
         self.last_progress = asdict(event)
         self.store.update(
             self.id,
@@ -316,9 +363,12 @@ class TaskRecorder:
             cache=dict(self.metrics),
             error=safe_error(error) if error else None,
         )
-        self.store.event(
-            self.id, status, safe_error(error) if error else "翻译完成，文件已保存"
-        )
+        message = "翻译完成，文件已保存"
+        if self.last_progress.get("preserved"):
+            message += (
+                f"，{preserved_count(self.last_progress['preserved'])}保留原文，请复核"
+            )
+        self.store.event(self.id, status, safe_error(error) if error else message)
 
 
 def cache_event(kind):

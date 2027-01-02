@@ -39,6 +39,50 @@ class ScanBackground:
         )
 
 
+def _dense_ocr_on_white_paper(page, traces, image):
+    """Measure paper and ink at OCR letters, independently of photographs."""
+    points = [
+        ((l + r) / 2, (t + b) / 2)
+        for trace in traces
+        if trace["type"] == 3
+        for code, _, _, (l, t, r, b) in trace["chars"]
+        if 0 < code < 128 and chr(code).isalpha()
+    ]
+    if len(points) < 300:
+        return False
+    height, width = image.shape[:2]
+    sx, sy = width / page.rect.width, height / page.rect.height
+    points = np.asarray(points[:: max(1, len(points) // 400)][:512])
+    x, y = (points * (sx, sy)).astype(int).T
+    valid = (x >= 4) & (y >= 4) & (x < width - 4) & (y < height - 4)
+    if valid.sum() < len(points) * 0.94:
+        return False
+    delta = np.arange(-4, 5)
+    pixels = image[
+        y[valid, None, None] + delta[None, :, None],
+        x[valid, None, None] + delta[None, None, :],
+        :3,
+    ].min(axis=3)
+    paper = (pixels >= 245).mean(axis=(1, 2))
+    ink = (pixels < 155).mean(axis=(1, 2))
+    return bool(((paper >= 0.26) & (ink > 0.02)).mean() >= 0.74)
+
+
+def unsafe_ocr_overlay(page):
+    """Never print visible target text over an unmasked page-sized scan."""
+    if not page.get_images():
+        return False
+    if not any(
+        (x1 - x0) * (y1 - y0) >= 0.85 * page.rect.width * page.rect.height
+        for image in page.get_image_info()
+        for x0, y0, x1, y1 in [image["bbox"]]
+    ):
+        return False
+    traces = page.get_texttrace()
+    hidden = sum(len(t["chars"]) for t in traces if t["type"] == 3)
+    return hidden >= 10 and hidden >= 0.9 * sum(len(t["chars"]) for t in traces)
+
+
 def detect_scan_background(page: Any, rgb_image: np.ndarray) -> ScanBackground | None:
     """Accept only white-paper, axis-aligned scans with a hidden OCR layer.
 
@@ -51,9 +95,11 @@ def detect_scan_background(page: Any, rgb_image: np.ndarray) -> ScanBackground |
     if hidden < 10 or hidden < 0.9 * total or page.rotation:
         return None
     samples = rgb_image[::4, ::4, :3].astype(np.int16)
-    if (
-        np.mean(samples.max(axis=2) - samples.min(axis=2) > 12) > 0.01
-        or np.mean(samples.min(axis=2) >= 245) < 0.70
+    if np.mean(samples.max(axis=2) - samples.min(axis=2) > 12) > 0.01:
+        return None
+    white = np.mean(samples.min(axis=2) >= 245)
+    if white < 0.70 and (
+        white < 0.48 or not _dense_ocr_on_white_paper(page, traces, rgb_image)
     ):
         return None
     direct_images = {

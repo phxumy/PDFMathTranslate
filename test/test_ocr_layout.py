@@ -127,5 +127,36 @@ class TestOCRLayout(unittest.TestCase):
         )
 
 
+def test_rejected_ocr_paragraph_keeps_pixels_and_hidden_text():
+    from types import SimpleNamespace
+
+    with pymupdf.open() as artwork, pymupdf.open() as doc:
+        image = artwork.new_page(width=200, height=160)
+        image.insert_text((15, 34), "Time: 23.5 ms", fontsize=14)
+        image.insert_text((15, 130), "Lower words", fontsize=14)
+        page = doc.new_page(width=200, height=160)
+        page.insert_image(page.rect, pixmap=image.get_pixmap())
+        for y, text in ((34, "Time: 23.5 ms"), (130, "Lower words")):
+            page.insert_text((15, y), text, fontsize=14, render_mode=3)
+        before = _pixels(page)[:65].copy()
+        translator = SimpleNamespace(
+            translate=lambda s: "Time: 2.35 ms" if "23.5" in s else "Translated"
+        )
+        notes = []
+        detection = YoloResult([np.array([0, 0, 200, 160, 0.9, 0])], ["text"])
+        translate_ocr_page(
+            page,
+            detection,
+            translator,
+            pymupdf.Font("helv"),
+            2,
+            on_preserve=lambda *args: notes.append(args),
+        )
+        assert notes == [(1, 1, "number_mismatch")]
+        assert np.array_equal(_pixels(page)[:65], before)
+        assert "23.5" in page.get_text() and "Translated" in page.get_text()
+        assert "Lower words" not in page.get_text()
+
+
 if __name__ == "__main__":
     unittest.main()

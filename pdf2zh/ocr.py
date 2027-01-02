@@ -16,6 +16,9 @@ from statistics import median
 from pymupdf import Archive, Document, Rect, TEXTFLAGS_DICT, TEXT_PRESERVE_IMAGES
 from tenacity import retry, wait_fixed, stop_after_attempt, retry_if_exception
 
+from pdf2zh.content_contract import ContentContract
+from pdf2zh.codex_errors import CodexTranslationValidationError
+from pdf2zh.glyphs import unreliable_unicode
 from pdf2zh.text_spacing import add_cjk_latin_spacing
 
 logger = logging.getLogger(__name__)
@@ -117,7 +120,14 @@ def ocr_paragraphs(page, detection):
 
 
 def translate_ocr_page(
-    page, detection, translator, font, thread, cancellation_event=None
+    page,
+    detection,
+    translator,
+    font,
+    thread,
+    cancellation_event=None,
+    *,
+    on_preserve=None,
 ):
     paragraphs = ocr_paragraphs(page, detection)
     if not paragraphs:
@@ -136,7 +146,9 @@ def translate_ocr_page(
             raise asyncio.CancelledError("task cancelled")
         return translator.translate(paragraph[1])
 
+    contracts = [ContentContract.capture(p[1], {}) for p in paragraphs]
     translations = [""] * len(paragraphs)
+    failed = set()
     with ThreadPoolExecutor(max_workers=max(1, thread)) as executor:
         futures = {
             executor.submit(copy_context().run, translate, p): i
@@ -144,10 +156,33 @@ def translate_ocr_page(
         }
         try:
             for future in as_completed(futures):
-                translations[futures[future]] = future.result()
+                index = futures[future]
+                try:
+                    translations[index] = future.result()
+                except CodexTranslationValidationError:
+                    failed.add(index)
         finally:
             for future in futures:
                 future.cancel()
+    # No masking or redaction until the recovered text is safe to replace.
+    for i, (contract, text) in enumerate(zip(contracts, translations, strict=True)):
+        reason = "validation_failed" if i in failed else contract.violation(text, {})
+        if not reason and any(
+            unreliable_unicode(ch) or not font.has_glyph(ord(ch))
+            for ch in set(text)
+            if not ch.isspace()
+        ):
+            reason = "unavailable_glyph"
+        if reason:
+            translations[i] = ""
+            logger.warning(
+                "Preserved OCR pixels on page %d, paragraph %d (%s)",
+                page.number + 1,
+                i + 1,
+                reason,
+            )
+            if on_preserve:
+                on_preserve(page.number + 1, i + 1, reason)
     if not any(text.strip() for text in translations):
         return
     archive = Archive((font.buffer, "ocr.ttf"))
@@ -184,7 +219,14 @@ def translate_ocr_page(
                 raise RuntimeError("OCR translation could not fit its paragraph box")
         # Remove the invisible OCR layer, keeping source pixels and annotations.
         links = page.get_links()
-        page.add_redact_annot(page.rect * page.derotation_matrix, fill=False)
+        if all(translations):
+            page.add_redact_annot(page.rect * page.derotation_matrix, fill=False)
+        else:
+            # A rejected block keeps both its pixels and its hidden OCR text.
+            for (_, _, _, words), text in zip(paragraphs, translations):
+                if text:
+                    for rect in words:
+                        page.add_redact_annot(rect * page.derotation_matrix, fill=False)
         page.apply_redactions(images=0, graphics=0, text=0)
         for link in links:
             page.insert_link(link)

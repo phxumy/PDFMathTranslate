@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+import unicodedata
 from io import BytesIO
 
 from fontTools.cffLib import CFFFontSet
@@ -13,7 +14,8 @@ from pdfminer.encodingdb import name2unicode
 from pdfminer.pdftypes import dict_value, stream_value
 from pdfminer.psparser import literal_name
 
-from pdf2zh.verified_ttf import restore_verified_ttf
+from pdf2zh.glyphs import MATH_LETTER
+from pdf2zh.verified_ttf import restore_verified_ttf, verified_ttf_map
 
 # A few legacy math subsets expose Latin names and WinAnsi codes even
 # though the glyphs are Greek. Match the actual glyph outline independently
@@ -73,7 +75,6 @@ _MATH_OUTLINES = {
     ("t", 385, "dfea02cf42c2e9a32d321d1b"): "τ",
     ("w", 625, "99ac13e356bb1f84588f900c"): "ω",
     ("DoubleCapZ", 750, "93b115f932fc33e07efd8b09"): "ℤ",
-    ("tildewide", 646, "163eff6a4dd67db62c2c2063"): "˜",
     # Verified Computer Modern, MnSymbol and MathTime glyph variants.
     ("pi", 570, "dd7917aeac07980c07289b4a"): "π",
     ("tau", 437, "3f590a92caa44b6791e8c4f6"): "τ",
@@ -1134,6 +1135,86 @@ endbfchar endcmap CMapName currentdict /CMap defineresource pop end end""",
     return changed
 
 
+def repair_letterlike_aliases(font, spec) -> None:
+    """Read a prose letter mislabelled as its styled form in ToUnicode.
+
+    A publisher may use the same Unicode value for an ordinary capital
+    in a byline and a distinct script letter in an equation. Require
+    agreement of the ASCII slot, explicit encoding, embedded glyph name,
+    surrounding alphabet and advance. Never modify the PDF font resource.
+    """
+    if getattr(font, "_pdf2zh_alias_checked", False):
+        return
+    font._pdf2zh_alias_checked = True
+    mapping = getattr(getattr(font, "unicode_map", None), "cid2unichr", None)
+    if (
+        not mapping
+        or "Encoding" not in spec
+        or literal_name(spec.get("Subtype")) != "Type1"
+    ):
+        return
+    encoding = getattr(font, "cid2unicode", {})
+    letters = {
+        n: chr(n)
+        for n in range(65, 123)
+        if chr(n).isalpha() and encoding.get(n) == chr(n)
+    }
+    pending = {
+        n: ch
+        for n, ch in letters.items()
+        if MATH_LETTER.fullmatch(mapping.get(n) or "")
+        and unicodedata.normalize("NFKC", mapping[n]) == ch
+    }
+    if not pending or sum(mapping.get(n) == ch for n, ch in letters.items()) < 16:
+        return
+    descriptor = dict_value(spec.get("FontDescriptor", {}))
+    if "FontFile3" not in descriptor:
+        return
+    try:
+        stream = stream_value(descriptor["FontFile3"])
+        if literal_name(stream.get("Subtype")) != "Type1C":
+            return
+        data = stream.get_data()
+        if not data or len(data) > 2_000_000:
+            return
+        cff = CFFFontSet()
+        cff.decompile(BytesIO(data), None)
+        if len(cff.fontNames) != 1:
+            return
+        face = cff[cff.fontNames[0]]
+        if "ROS" in face.rawDict or tuple(face.FontMatrix) != (
+            0.001,
+            0,
+            0,
+            0.001,
+            0,
+            0,
+        ):
+            return
+        recovered = {}
+        for n, ch in pending.items():
+            if ch not in face.CharStrings or n not in font.widths:
+                continue
+            glyph = face.CharStrings[ch]
+            pen = RecordingPen()
+            glyph.draw(pen)
+            if pen.value and abs(glyph.width - font.widths[n]) <= 1:
+                recovered[n] = ch
+        mapping.update(recovered)
+    except (
+        AttributeError,
+        KeyError,
+        TypeError,
+        ValueError,
+        IndexError,
+        EOFError,
+        AssertionError,
+        OverflowError,
+        RuntimeError,
+    ):
+        return
+
+
 def repair_stix_replacement_mapping(font, spec) -> None:
     """Expose one known STIX horizontal glyph hidden by a broken ToUnicode.
 
@@ -1864,6 +1945,154 @@ def _bitmap_tex_symbols(document, xref):
     return result
 
 
+_OUTLINE_MATH_FACE = re.compile(
+    r"(?:[A-Z]{6}\+)?(?:Adv(?:P(?:40271B|48E673|3EDAA1|3E46BD|3E11FA|697C|3EAA99|7DA6|414BFB|4C4E(?:74|46|51|59)|S(?:MP10|4731B1|4721B4|44A44B|3FDD77))"
+    r"|TT[0-9a-fA-F]{8}\.I|T377|MacMthSyN)|RMTMI|MTEX|CM(?:SY|MI|EX)(?:6|7|8|9|10)|SymbolMT[23]?|BLEX|EuclidExtra2|RBLMI|MTSYN|MnSymbol(?:7|9|10)|MSBM10|stmary7|MathPackTen|Mathematica7|MathematicalPi-(?:One|Two|Three|Four|Five|Six))",
+)
+
+
+def _outline_math_map(document, xref, name):
+    """Use one outline + encoding proof for both context and searchable output."""
+    try:
+        glyphs = _verified_outlines(document.extract_font(xref)[-1], _MATH_OUTLINES)
+        mode, ref = document.xref_get_key(xref, "ToUnicode")
+        if not glyphs or mode not in ("xref", "null"):
+            return {}
+        original = document.xref_stream(int(ref.split()[0])) if mode == "xref" else None
+        changes = _verified_math_codes(
+            document.xref_get_key(xref, "Encoding"),
+            document.xref_get_key(xref, "Encoding/Differences")[1],
+            glyphs,
+            original,
+        )
+        if not changes:
+            changes = _restore_outline_aliases(
+                name.split("+")[-1],
+                document.xref_get_key(xref, "Encoding/Differences")[1],
+                glyphs,
+                original,
+            )
+    except (
+        RuntimeError,
+        AttributeError,
+        KeyError,
+        TypeError,
+        ValueError,
+        IndexError,
+        EOFError,
+        AssertionError,
+        OverflowError,
+    ):
+        return {}
+    return changes
+
+
+def verified_math_mappings(document, pages):
+    """Read-only mirrors keyed by PDF font object, never by subset name alone."""
+    result = {}
+    seen = set()
+    for number in pages:
+        for xref, ext, kind, name, *_ in document[number].get_fonts():
+            if not xref or xref in seen:
+                continue
+            seen.add(xref)
+            if (ext, kind) == ("ttf", "Type0") and document.xref_get_key(
+                xref, "Encoding"
+            ) == ("name", "/Identity-H"):
+                # The output stream also contains prior mappings that
+                # have not been verified against the embedded outlines.
+                changes = verified_ttf_map(document, xref, name, changes_only=True)
+                if changes:
+                    result[xref] = changes
+                continue
+            if (ext, kind) != ("cff", "Type1") or not _OUTLINE_MATH_FACE.fullmatch(
+                name
+            ):
+                continue
+            changes = _outline_math_map(document, xref, name)
+            if changes:
+                result[xref] = {
+                    code: chr(symbol) if isinstance(symbol, int) else symbol
+                    for code, symbol in changes.items()
+                }
+    return result
+
+
+def subset_preserving_encodings(document):
+    """Keep source text operands compatible with their original fonts.
+
+    The fallback subsetter can rewrite a simple TrueType font as a Type0
+    font with Identity-H, without rewriting any text strings. This consumes
+    two bytes per character instead of one. The same problem arises for a
+    composite font using a custom encoding. Restore only affected font
+    dictionaries, including fonts reached through nested Form XObjects.
+    """
+    protected = {}
+    faces = {}
+    for page in range(document.page_count):
+        for ref, ext, subtype, name, _, encoding, *_ in document.get_page_fonts(
+            page, full=True
+        ):
+            if (
+                ref <= 0
+                or ref in faces
+                or ext not in {"ttf", "otf", "woff", "woff2"}
+                or (len(name) > 6 and name[6] == "+")
+            ):
+                continue
+            faces[ref] = name
+            if subtype != "Type0" or encoding != "Identity-H":
+                protected[ref] = document.xref_object(ref, compressed=True)
+    # A name-based subsetter cannot distinguish two different programs
+    # with the same family/style or PostScript name. This happens when
+    # an existing subset lacks its prefix and a new font is added for
+    # the translation. The same character may have different glyph IDs.
+    aliases = {}
+    incomplete = set()
+    for ref, name in faces.items():
+        program = document.extract_font(ref)[-1]
+        if not program:
+            incomplete.add(ref)
+            continue
+        try:
+            with TTFont(BytesIO(program), lazy=True) as face:
+                if "post" not in face:
+                    incomplete.add(ref)
+                    continue
+                if len(faces) == 1:
+                    continue
+                names = [
+                    name,
+                    face["name"].getDebugName(4),
+                    face["name"].getDebugName(6),
+                ]
+        except MemoryError:
+            raise
+        except Exception:
+            incomplete.add(ref)
+            continue
+        fingerprint = hashlib.sha256(program).digest()
+        for alias in names:
+            if alias:
+                aliases.setdefault(alias[:33], {})[ref] = fingerprint
+    for entries in aliases.values():
+        if len(set(entries.values())) > 1:
+            for ref in entries:
+                protected[ref] = document.xref_object(ref, compressed=True)
+    try:
+        # PyMuPDF's fallback skips tagged subsets. Some embedded subsets
+        # omit both the tag and the post table required by fontTools.
+        # Mark just those faces during subsetting, even in nested forms.
+        for ref in incomplete:
+            protected[ref] = document.xref_object(ref, compressed=True)
+            document.xref_set_key(ref, "BaseFont", f"/PDFZHO+Preserved{ref}")
+        document.subset_fonts(fallback=True)
+    finally:
+        for ref, original in protected.items():
+            if document.xref_object(ref, compressed=True) != original:
+                document.update_object(ref, original)
+
+
 def restore_preserved_font_maps(document, pages):
     """Make preserved math and ligatures searchable after reflow."""
     seen = set()
@@ -2041,47 +2270,8 @@ def restore_preserved_font_maps(document, pages):
                     if changes:
                         _install_symbol_map(document, xref, changes)
                         continue
-            if re.fullmatch(
-                r"(?:[A-Z]{6}\+)?(?:Adv(?:P(?:40271B|48E673|3EDAA1|3E46BD|3E11FA|697C|3EAA99|7DA6|414BFB|4C4E(?:74|46|51|59)|S(?:MP10|4731B1|4721B4|44A44B|3FDD77))"
-                r"|TT[0-9a-fA-F]{8}\.I|T377|MacMthSyN)|RMTMI|MTEX|CM(?:SY|MI|EX)(?:6|7|8|9|10)|SymbolMT[23]?|BLEX|EuclidExtra2|RBLMI|MTSYN|MnSymbol(?:7|9|10)|MSBM10|stmary7|MathPackTen|Mathematica7|MathematicalPi-(?:One|Two|Three|Four|Five|Six))",
-                name,
-            ):
-                try:
-                    glyphs = _verified_outlines(
-                        document.extract_font(xref)[-1], _MATH_OUTLINES
-                    )
-                    mode, ref = document.xref_get_key(xref, "ToUnicode")
-                    if not glyphs or mode not in ("xref", "null"):
-                        continue
-                    original = (
-                        document.xref_stream(int(ref.split()[0]))
-                        if mode == "xref"
-                        else None
-                    )
-                    changes = _verified_math_codes(
-                        document.xref_get_key(xref, "Encoding"),
-                        document.xref_get_key(xref, "Encoding/Differences")[1],
-                        glyphs,
-                        original,
-                    )
-                    if not changes:
-                        changes = _restore_outline_aliases(
-                            name.split("+")[-1],
-                            document.xref_get_key(xref, "Encoding/Differences")[1],
-                            glyphs,
-                            original,
-                        )
-                except (
-                    AttributeError,
-                    KeyError,
-                    TypeError,
-                    ValueError,
-                    IndexError,
-                    EOFError,
-                    AssertionError,
-                    OverflowError,
-                ):
-                    continue
+            if _OUTLINE_MATH_FACE.fullmatch(name):
+                changes = _outline_math_map(document, xref, name)
                 if changes:
                     _install_symbol_map(document, xref, changes)
                 continue

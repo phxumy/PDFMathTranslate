@@ -31,6 +31,7 @@ from pdf2zh.converter import TranslateConverter
 from pdf2zh.doclayout import OnnxModel
 from pdf2zh.font_cmap import prepare_pdf_text_font
 from pdf2zh.identity_layout import (
+    author_directory_rows,
     description_table_cells,
     coordinate_table_cells,
     email_byline_rows,
@@ -47,9 +48,11 @@ from pdf2zh.journal_references import (
 )
 from pdf2zh.code_blocks import source_listing_rects
 from pdf2zh.source_font import (
+    subset_preserving_encodings,
     restore_preserved_font_maps,
     restore_publisher_symbols,
     restore_scientific_symbol_maps,
+    verified_math_mappings,
 )
 from pdf2zh.reflow_links import relocate_reflowed_links
 from pdf2zh.fraction_reflow import relocate_fraction_artwork
@@ -60,7 +63,7 @@ from pdf2zh.link_annotations import (
     suppress_reflowed_link_borders,
 )
 from pdf2zh.pdfinterp import PDFPageInterpreterEx
-from pdf2zh.scanned_pdf import prepare_scan_background
+from pdf2zh.scanned_pdf import prepare_scan_background, unsafe_ocr_overlay
 from pdf2zh.ocr import _ocr_pages, translate_ocr_page
 from time import perf_counter
 from pdf2zh.source_spelling import (
@@ -232,7 +235,7 @@ def _display_definition_rows(blocks, width):
     The outer block must include ordinary words on multiple baselines.
     """
     candidates = []
-    for block in blocks:
+    for number, block in enumerate(blocks):
         lines = block.get("lines", ())
         if not lines or len(lines) > 14 or not block.get("bbox"):
             continue
@@ -241,6 +244,31 @@ def _display_definition_rows(blocks, width):
         text = " ".join(
             "".join(s.get("text", "") for s in line["spans"]).strip() for line in lines
         ).strip()
+        if (
+            len(lines) == 1
+            and number + 1 < len(blocks)
+            and re.fullmatch(r"[A-Z][a-zA-Z, -]{10,135}\s+[^=<>{}:]{1,14}:", text)
+            and len(re.findall(r"\b[a-z]{3,}\b", text)) >= 3
+        ):
+            # A short lead-in to a display may fall within the formula
+            # detector box at a column break. Require a separate physical
+            # baseline followed by an indented mathematical relation.
+            nxt = blocks[number + 1]
+            equation = "".join(
+                span.get("text", "")
+                for row in nxt.get("lines", ())
+                for span in row["spans"]
+            )
+            a, b, c, d = block["bbox"]
+            if (
+                "bbox" in nxt
+                and 0 < nxt["bbox"][0] - a < 0.23 * width
+                and 0 < nxt["bbox"][1] - d < 1.6 * (d - b)
+                and re.search(r"[=≈≃]", equation)
+                and re.search(r"[∂∫Σ∑α-ω]", equation)
+                and not re.search(r"[A-Za-z]{5,}", equation)
+            ):
+                yield "publisher_text", block["bbox"]
         if re.match(r"^(?:[Ww]here|Here)\s+", text):
             candidates.append((block["bbox"], text))
             # A long formula may be extracted in several superposed spans
@@ -303,10 +331,363 @@ def _display_definition_rows(blocks, width):
             break
 
 
+def _numbered_heading_span(block, width, sx):
+    """Join a section label and heading separated by a large horizontal gap.
+
+    A PDF text block can expose the section label and the remainder as
+    two lines on exactly the same baseline. Require centered typography
+    and an isolated label, so two columns cannot enlarge one another.
+    """
+    lines = block.get("lines", ())
+    if len(lines) != 2 or any(
+        not row.get("spans") or tuple(row.get("dir", (1, 0))) != (1, 0) for row in lines
+    ):
+        return None
+    label, text = (
+        "".join(s.get("text", "") for s in row["spans"]).strip() for row in lines
+    )
+    if (
+        not re.fullmatch(r"(?:[A-Z]|[IVXL]{2,6}|\d{1,2}(?:\.\d+){0,2})\.", label)
+        or len(re.findall(r"\b[A-Za-z]{3,}\b", text)) < 3
+        or not text[:1].isupper()
+        or re.search(r"[=<>∫∑]", text)
+    ):
+        return None
+    spans = [s for row in lines for s in row["spans"]]
+    if len({s.get("font") for s in spans}) != 1:
+        return None
+    a, b, c, d = lines[0]["bbox"]
+    x, y, r, t = lines[1]["bbox"]
+    em = d - b
+    if (
+        em > 0
+        and max(abs(b - y), abs(d - t)) < 0.13 * em
+        and 0.35 * em < x - c < 3 * em
+        and r - a > 12 * em
+        and abs((a + r) * sx - width) < 2.5 * em * sx
+    ):
+        return a, min(b, y), r, max(d, t)
+    return None
+
+
+def _restore_clipped_text_edges(blocks, recovered, width, height, sx, sy):
+    """Use the source block if the detector cut through one or both margins.
+
+    Retain the original class and confidence. Only extend a matching
+    paragraph horizontally, so a nearby displayed equation remains fixed.
+    """
+    for block in blocks:
+        members = block.get("lines", ())
+        bounds = _numbered_heading_span(block, width, sx)
+        if bounds:
+            left, top, right, bottom = bounds
+            em = bottom - top
+            for i, d in enumerate(recovered):
+                a, b, c, e = d.bounds
+                if (
+                    d.class_name == "title"
+                    and abs(e - height + top * sy) < 0.8 * em * sy
+                    and abs(b - height + bottom * sy) < 0.8 * em * sy
+                    and left * sx - em * sx <= a < c <= (right + em) * sx
+                    and c - a >= 0.6 * (right - left) * sx
+                    and (left * sx < a or right * sx > c)
+                ):
+                    recovered[i] = _LayoutDetection(
+                        d.value,
+                        d.class_name,
+                        (
+                            min(a, max(0, int(left * sx) - 1)),
+                            b,
+                            max(c, min(width - 1, int(right * sx) + 1)),
+                            e,
+                        ),
+                        d.confidence,
+                    )
+                    break
+        if len(members) != 1 or tuple(members[0].get("dir", (1, 0))) != (1, 0):
+            continue
+        line = members[0]
+        left, top, right, bottom = line["bbox"]
+        if top * sy > 0.32 * height or (right - left) * sx < 0.56 * width:
+            continue
+        heading = "".join(s.get("text", "") for s in line["spans"]).strip()
+        if len(re.findall("[A-Za-z]{3,}", heading)) < 5:
+            continue
+        em = bottom - top
+        for i, d in enumerate(recovered):
+            a, b, c, e = d.bounds
+            if (
+                d.class_name == "title"
+                and d.confidence >= 0.6
+                and abs(e - height + top * sy) < 0.6 * em * sy
+                and abs(b - height + bottom * sy) < 0.6 * em * sy
+                and abs(a - left * sx) < 2 * em * sx
+                and abs(c - right * sx) < 2 * em * sx
+                and (left * sx < a or right * sx > c)
+            ):
+                recovered[i] = _LayoutDetection(
+                    d.value,
+                    d.class_name,
+                    (
+                        min(a, max(0, int(left * sx) - 1)),
+                        b,
+                        max(c, min(width - 1, int(right * sx) + 1)),
+                        e,
+                    ),
+                    d.confidence,
+                )
+                break
+    # A paragraph can span a PDF block boundary at an inline formula, or
+    # two adjacent paragraphs can share a single PDF block. A long physical
+    # line provides independent evidence for the left edge in either case.
+    for i, detection in enumerate(recovered):
+        a, b, c, e = detection.bounds
+        if detection.class_name != "plain text" or c - a < width * 0.55:
+            continue
+        for block in blocks:
+            for line in block.get("lines", ()):
+                if tuple(line.get("dir", (1, 0))) != (1, 0):
+                    continue
+                x, y, right, bottom = line["bbox"]
+                em = bottom - y
+                if not (
+                    0 < a - x * sx < 1.8 * em * sx
+                    and a + (c - a) * 0.55 < right * sx < c + 0.5 * em * sx
+                    and b <= height - bottom * sy + em * sy * 0.2
+                    and e >= height - y * sy - em * sy * 0.2
+                ):
+                    continue
+                text = "".join(s.get("text", "") for s in line["spans"]).strip()
+                if (
+                    not re.match(r"^[A-Za-z]{2,}\s+[a-z]", text)
+                    or len(re.findall(r"\b[a-z]{2,}\b", text)) < 7
+                ):
+                    continue
+                a = max(0, int(x * sx) - 1)
+                recovered[i] = _LayoutDetection(
+                    detection.value,
+                    detection.class_name,
+                    (a, b, c, e),
+                    detection.confidence,
+                )
+    for block in blocks:
+        lines = block.get("lines", ())
+        if "bbox" not in block or not 1 <= len(lines) <= 6:
+            continue
+        x0, y0, x1, y1 = block["bbox"]
+        narrow = (x1 - x0) * sx < 0.55 * width
+        if (x1 - x0) * sx < 0.30 * width or y1 - y0 > 90:
+            continue
+        if any(
+            tuple(l.get("dir", (1, 0))) != (1, 0) or not l.get("spans") for l in lines
+        ):
+            continue
+        text = " ".join(
+            "".join(s.get("text", "") for s in line["spans"]) for line in lines
+        ).strip()
+        if not re.match(r"^[A-Za-z]{2,}\b", text):
+            continue
+        if narrow:
+            # A short lead-in to a display can end in the middle of a
+            # word at a column boundary. Only use a prose-only line
+            # with its own terminal punctuation and close matching box.
+            if (
+                len(lines) != 1
+                or not re.search(r"[A-Za-z][.:!?]$", text)
+                or len(re.findall(r"\b[a-z]{2,}\b", text)) < 6
+                or re.search(r"[=<>∑∫]", text)
+            ):
+                continue
+        elif len(re.findall(r"\b[a-z]{3,}\b", text)) < 7:
+            continue
+        em = lines[0]["bbox"][3] - lines[0]["bbox"][1]
+        if em <= 0 or any(
+            not 0.55 * em < b["bbox"][1] - a["bbox"][1] < 2 * em
+            for a, b in zip(lines, lines[1:])
+        ):
+            continue
+        left, right = x0 * sx, x1 * sx
+        caption = re.match(
+            r"^(?:Extended\s+Data\s+|Supplementary\s+)?(?:Fig(?:ure)?|Table)\.?\s+S?\d+\b",
+            text,
+            re.I,
+        )
+        for i, d in enumerate(recovered):
+            a, b, c, e = d.bounds
+            if (
+                not (
+                    d.class_name == "plain text"
+                    or (caption and d.class_name in {"figure_caption", "table_caption"})
+                )
+                or abs(e - (height - y0 * sy)) > 0.6 * em * sy
+                or abs(b - (height - y1 * sy)) > 0.6 * em * sy
+                or (a <= left and c >= right)
+            ):
+                continue
+            margin = em * sx
+            close = -margin < a - left < 2 * margin and -margin < right - c < 2 * margin
+            # An isolated text line between separate displayed equations
+            # can be detected only in its middle. Do not extend short,
+            # stacked formula fragments or ambiguous multi-line blocks.
+            inside = (
+                len(lines) == 1
+                and d.class_name == "plain text"
+                and c - a > 0.65 * (right - left)
+                and left < a < c < right
+                and d.confidence >= 0.5
+                and not re.search(r"[=<>∑∫]", text)
+            )
+            if narrow and (not close or max(a - left, right - c) > 1.2 * margin):
+                continue
+            if close or inside:
+                recovered[i] = _LayoutDetection(
+                    d.value,
+                    d.class_name,
+                    (
+                        min(a, max(0, int(left) - 1)),
+                        b,
+                        max(c, min(width - 1, int(right) + 1)),
+                        e,
+                    ),
+                    d.confidence,
+                )
+                break
+
+
+def _column_section_start(blocks, width, height):
+    """Recognize a section at the top of a column from the next prose block."""
+    for first, following in zip(blocks, blocks[1:]):
+        head = first.get("lines", ())
+        body = following.get("lines", ())
+        if (
+            not 1 <= len(head) <= 2
+            or len(body) < 3
+            or "bbox" not in first
+            or "bbox" not in following
+        ):
+            continue
+        left, top, right, bottom = first["bbox"]
+        a, b, c, _ = following["bbox"]
+        em = bottom - top
+        if not (
+            5 < em < 16
+            and 0.05 * height < top < 0.22 * height
+            and 0.32 * width < c - a < 0.49 * width
+            and a - 1 <= left < right <= c + 1
+            and 0.5 * em < b - bottom < 3 * em
+            and all(tuple(x.get("dir", (1, 0))) == (1, 0) for x in (*head, *body[:2]))
+            and all(abs(x["bbox"][1] - top) < 0.15 * em for x in head)
+            and abs(a + c - left - right) < 1.8 * em
+        ):
+            continue
+        text = " ".join(
+            "".join(s.get("text", "") for s in x.get("spans", ())).strip() for x in head
+        )
+        prose = " ".join(
+            s.get("text", "") for l in body[:3] for s in l.get("spans", ())
+        )
+        if (
+            re.fullmatch(r"[IVXL]{1,6}\.\s+[A-Z][A-Z \-]{4,100}", text)
+            and len(re.findall("[a-z]{3,}", prose)) >= 6
+            and all(
+                s.get("flags", 0) & 16
+                or re.search(r"Bold|CMBX", s.get("font", ""), re.I)
+                for l in head
+                for s in l.get("spans", ())
+            )
+        ):
+            yield "source_heading", first["bbox"]
+
+
+def _numbered_prose_notes(blocks, page_height):
+    """Split a bottom-of-page note block at aligned smaller numerals.
+
+    Require a sequence of note numbers in a separate face or size and
+    prose with ordinary line spacing. The layout detector may have
+    excluded the top half of this block as page furniture.
+    """
+    for block in blocks:
+        lines = block.get("lines", ())
+        if len(lines) < 2 or "bbox" not in block:
+            continue
+        left, top, right, bottom = block["bbox"]
+        if (
+            top < 0.35 * page_height
+            or bottom < 0.79 * page_height
+            or any(
+                not r.get("spans") or tuple(r.get("dir", (1, 0))) != (1, 0)
+                for r in lines
+            )
+        ):
+            continue
+        starts = []
+        for idx, line in enumerate(lines):
+            spans = line["spans"]
+            label = spans[0].get("text", "").strip()
+            if len(spans) < 2 or not re.fullmatch("[1-9][0-9]{0,2}", label):
+                continue
+            em = spans[1].get("size", 0)
+            if (
+                6 <= em <= 13
+                and 0.55 * em <= spans[0].get("size", 0) < 0.89 * em
+                and spans[1].get("text", "")[:1].isspace()
+                and "bbox" in spans[1]
+                and 0 <= line["bbox"][0] - left < 2.4 * em
+            ):
+                starts.append((idx, int(label), spans[1]["bbox"][0], em))
+        if len(starts) < 2 or starts[0][0] != 0:
+            continue
+        x, em = starts[0][2:]
+        if any(
+            n != starts[0][1] + j
+            or abs(a - x) > 0.25 * em
+            or abs(size - em) > 0.08 * em
+            for j, (_, n, a, size) in enumerate(starts)
+        ) or any(
+            not 0.68 * em < b["bbox"][1] - a["bbox"][1] < 1.8 * em
+            for a, b in zip(lines, lines[1:])
+        ):
+            continue
+        words = " ".join(s.get("text", "") for l in lines for s in l["spans"])
+        if len(re.findall(r"\b[a-z]{3,}\b", words)) < 7:
+            continue
+        cuts = [item[0] for item in starts] + [len(lines)]
+        for i, j in zip(cuts, cuts[1:]):
+            group = lines[i:j]
+            # The underscores in a printed URI can be tiny images, with
+            # no annotation supplying their text. Keep a standalone final
+            # URL row in place with its artwork, apart from the translated
+            # preceding sentence. Never freeze a paragraph containing a URL.
+            if len(group) >= 2:
+                last = "".join(s.get("text", "") for s in group[-1]["spans"]).strip()
+                if (
+                    re.fullmatch(
+                        r"https?://[A-Za-z0-9.-]+/[\w .%+~/?&=:\-]+\.(?:pdf|html?|txt|ps)",
+                        last,
+                        re.I,
+                    )
+                    and group[-1]["bbox"][1] >= group[-2]["bbox"][3]
+                ):
+                    yield "publisher_identity", group[-1]["bbox"]
+                    group = group[:-1]
+            yield "source_prose_note", (
+                min(row["bbox"][0] for row in group),
+                group[0]["bbox"][1],
+                max(row["bbox"][2] for row in group),
+                group[-1]["bbox"][3],
+            )
+
+
 def _recover_source_text_rows(detections, page, height, width):
     """Recover exact institutional rows and explicitly labelled supplement titles."""
-    from pdf2zh.display_math import matrix_display_rows
+    from pdf2zh.display_math import (
+        dense_series_rows,
+        matrix_display_rows,
+        outlined_equation_rows,
+        inline_artwork_rows,
+    )
     from pdf2zh.journal_references import author_note_reference_rows
+    from pdf2zh.table_geometry import physical_table_rows
     from pdf2zh.translation_policy import looks_like_affiliation
 
     blocks = page.get_text("dict")["blocks"]
@@ -315,10 +696,194 @@ def _recover_source_text_rows(detections, page, height, width):
     sx, sy = width / page.rect.width, height / page.rect.height
     coordinate_rows = set()
     if not getattr(page, "rotation", 0):
+        _restore_clipped_text_edges(blocks, recovered, width, height, sx, sy)
         rows = list(hanging_reference_rows(blocks))
+        rows.extend(physical_table_rows(page, lines, blocks))
+        rows.extend(author_directory_rows(blocks))
+        rows.extend(_column_section_start(blocks, page.rect.width, page.rect.height))
+        # A one-pixel image used as a printed underscore splits the text
+        # block in a dict extraction that includes images. Regroup text
+        # only when such an image is present in the lower note area.
+        note_blocks = blocks
+        if any(
+            block.get("type") == 1
+            and block.get("width") == block.get("height") == 1
+            and "bbox" in block
+            and block["bbox"][1] > 0.35 * page.rect.height
+            and 0.1 < block["bbox"][3] - block["bbox"][1] < 1.5
+            and 0.8 < block["bbox"][2] - block["bbox"][0] < 8
+            for block in blocks
+        ):
+            note_blocks = page.get_text("dict", flags=0)["blocks"]
+        rows.extend(_numbered_prose_notes(note_blocks, page.rect.height))
+        # A broad list box can be overlaid by a clipped detection on a
+        # single short item. Two aligned consecutive markers show that
+        # the entire visual row belongs to the same numbered item.
+        for first, following in zip(blocks, blocks[1:]):
+            group = first.get("lines", ())
+            nxt = following.get("lines", ())
+            if len(group) != 1 or not nxt or "bbox" not in first:
+                continue
+            line = group[0]
+            if any(tuple(l.get("dir", (1, 0))) != (1, 0) for l in (line, nxt[0])):
+                continue
+            s, t = (
+                "".join(span.get("text", "") for span in l["spans"]).strip()
+                for l in (line, nxt[0])
+            )
+            number = re.match(r"^\(([ivx]+)\)\s*[A-Z]", s)
+            if not number or not s.endswith(".") or len(re.findall("[a-z]{3,}", s)) < 4:
+                continue
+            series = ("i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x")
+            left, top, right, bottom = line["bbox"]
+            if (
+                number[1] in series[:-1]
+                and t.startswith(f"({series[series.index(number[1]) + 1]})")
+                and abs(nxt[0]["bbox"][0] - left) < bottom - top
+                and 0 < nxt[0]["bbox"][1] - bottom < 1.5 * (bottom - top)
+                and any(
+                    d.class_name == "plain text"
+                    and left * sx < d.bounds[0]
+                    and d.bounds[2] < right * sx
+                    and d.bounds[1] < height - (top + bottom) * sy / 2 < d.bounds[3]
+                    for d in detections
+                )
+            ):
+                rows.append(("publisher_text", line["bbox"]))
+        # A publisher badge can be a large symbol overprinted with two
+        # smaller letters. Preserve both layers, leaving its label free to
+        # translate. The letters alone do not establish an icon.
+        if any("*" == s.get("text", "").strip() for l in lines for s in l["spans"]):
+            icons = [
+                line["bbox"]
+                for line in lines
+                if line["bbox"][1] < 0.92 * page.rect.height
+                and len(line.get("spans", ())) == 1
+                and line["spans"][0].get("text", "").strip() in {"*", "●", "■"}
+                and 6 <= line["bbox"][2] - line["bbox"][0] <= 24
+            ]
+            for line in lines:
+                spans = line.get("spans", ())
+                if not spans or not re.fullmatch(
+                    r"[A-Za-zı]{1,3}", spans[0].get("text", "").strip()
+                ):
+                    continue
+                left, top, right, bottom = spans[0].get("bbox", line["bbox"])
+                for x0, y0, x1, y1 in icons:
+                    if x0 < left < right < x1 and y0 <= top < bottom <= y1:
+                        rows.append(("publisher_identity", (x0, y0, x1, y1)))
+                        break
         rows.extend(author_note_reference_rows(blocks))
         rows.extend(_display_definition_rows(blocks, page.rect.width))
         rows.extend(matrix_display_rows(blocks))
+        rows.extend(outlined_equation_rows(blocks, page))
+        rows.extend(inline_artwork_rows(blocks, page))
+        # Isolated continuation lines along a page edge can straddle
+        # the last pixel of a formula or column box. Keep a complete
+        # prose lead-in together with its variables.
+        for block in blocks:
+            members = block.get("lines", ())
+            if not members or len(members) > 40:
+                continue
+            for i, row in enumerate(members):
+                if not row.get("bbox") or tuple(row.get("dir", (1, 0))) != (1, 0):
+                    continue
+                value = "".join(
+                    span.get("text", "") for span in row.get("spans", ())
+                ).strip()
+                l, t, r, b = row["bbox"]
+                if (
+                    len(members) == 1
+                    and t > 0.88 * page.rect.height
+                    and re.match(r"^(?:where|with|and|for)\s", value)
+                    and re.search(r"\s(?:is|are|has|can|the|of)$", value)
+                    and len(re.findall("[a-z]{3,}", value)) >= 4
+                    and r - l > 0.32 * page.rect.width
+                ):
+                    rows.append(("publisher_text", row["bbox"]))
+                elif (
+                    len(members) == 1
+                    and r - l > page.rect.width * 0.45
+                    and re.fullmatch(r"Table\s+[A-Z0-9]+\.\s+.{28,180}\.", value, re.I)
+                    and len(re.findall(r"\b[a-z]{3,}\b", value)) >= 4
+                    and any(
+                        d.class_name == "table"
+                        and d.bounds[0] < (l + r) * 0.5 * sx < d.bounds[2]
+                        and -2 * (b - t) * sy
+                        < d.bounds[1] - (height - t * sy)
+                        < 4 * (b - t) * sy
+                        for d in detections
+                    )
+                ):
+                    rows.append(("source_table_caption", row["bbox"]))
+                elif (
+                    0 < i < len(members) - 1
+                    and re.fullmatch("[a-zA-Z]{5,24}:", value)
+                    and abs(l - members[i - 1]["bbox"][0]) < 1.5
+                    and len(
+                        re.findall(
+                            "[a-z]{3,}",
+                            "".join(
+                                s.get("text", "")
+                                for s in members[i - 1].get("spans", ())
+                            ),
+                        )
+                    )
+                    >= 4
+                    and 0.1 * (b - t) < members[i + 1]["bbox"][1] - t < 2.5 * (b - t)
+                    and members[i + 1]["bbox"][0] > l + 0.8 * (b - t)
+                ):
+                    # A short final word belongs to the paragraph even
+                    # if a letter touches the following display box.
+                    leading = members[: i + 1]
+                    if all(
+                        abs(a["bbox"][0] - l) < 2
+                        and tuple(a.get("dir", (1, 0))) == (1, 0)
+                        and 0.72 * (b - t) < n["bbox"][1] - a["bbox"][1] < 1.9 * (b - t)
+                        for a, n in zip(leading, leading[1:])
+                    ):
+                        rows.append(
+                            (
+                                "publisher_text",
+                                (
+                                    l,
+                                    leading[0]["bbox"][1],
+                                    max(a["bbox"][2] for a in leading),
+                                    b,
+                                ),
+                            )
+                        )
+        # An indented closing line can be swallowed by a display when
+        # the mathematical notation begins directly underneath. Recover
+        # only complete natural-language lead-ins in the same text block.
+        for block in blocks:
+            group = block.get("lines", ())
+            if len(group) < 2 or "bbox" not in block:
+                continue
+            last = group[-1]
+            x, t, r, b = last["bbox"]
+            sentence = (
+                "".join(s.get("text", "") for s in last.get("spans", ()))
+                .strip()
+                .replace("ﬁ", "fi")
+            )
+            if (
+                re.fullmatch(
+                    r"To [a-z]{3,}(?: [a-zA-Z-]+){3,14},? we [a-z]{3,}:?", sentence
+                )
+                and tuple(last.get("dir", (1, 0))) == (1, 0)
+                and 0.35 * (b - t) < x - block["bbox"][0] < 2.5 * (b - t)
+                and any(
+                    0 < following["bbox"][1] - b < 2.4 * (b - t)
+                    and x < following["bbox"][0] < r
+                    and "="
+                    in "".join(s.get("text", "") for s in following.get("spans", ()))
+                    for following in lines
+                    if "bbox" in following
+                )
+            ):
+                rows.append(("publisher_text", last["bbox"]))
+        rows.extend(dense_series_rows(blocks, page.rect.width, page.rect.height))
         # Some detectors cut a short strip off the left margin of a
         # full-width paragraph. Only extend the existing text detection
         # for a matching prose block, leaving adjacent equations untouched.
@@ -376,7 +941,39 @@ def _recover_source_text_rows(detections, page, height, width):
                     for l in members
                 )
                 statement = statement.replace("ﬁ", "fi")
-                if re.fullmatch(
+                left, top, right, bottom = block["bbox"]
+                if (
+                    re.fullmatch(
+                        r"(?:[IVXLCDM]+|[A-Z]{1,3}\s+\d+)\.\s+[A-Z][A-Z \-]{4,109}",
+                        statement,
+                    )
+                    and abs(left + right - page.rect.width) < page.rect.width * 0.05
+                    and 0.08 < top / page.rect.height < 0.9
+                    and all(abs(l["bbox"][1] - top) < 1.5 for l in members)
+                    and any(
+                        d.class_name == "title"
+                        and abs(d.bounds[3] - (height - top * sy)) < 5
+                        and abs(d.bounds[1] - (height - bottom * sy)) < 5
+                        and abs(d.bounds[0] - left * sx) < 15
+                        and abs(d.bounds[2] - right * sx) < 15
+                        for d in detections
+                    )
+                ):
+                    rows.append(("source_heading", block["bbox"]))
+                elif (
+                    len(members) == 2
+                    and re.match(
+                        r"^Supplement(?:ary|al) Material for [“\"]", statement, re.I
+                    )
+                    and all(
+                        abs(l["bbox"][0] + l["bbox"][2] - page.rect.width)
+                        < 0.05 * page.rect.width
+                        for l in members
+                    )
+                    and members[1]["bbox"][1] > members[0]["bbox"][3]
+                ):
+                    rows.extend(("source_heading", l["bbox"]) for l in members)
+                elif re.fullmatch(
                     r"Correction:\s+(?:The|This|In|An)\s+[^{}]{19,275}"
                     r"(?:corrected|fixed|updated|amended)\.",
                     statement,
@@ -388,7 +985,21 @@ def _recover_source_text_rows(detections, page, height, width):
                     and "distribution of this work" in statement
                     and not re.search(r"@|https?://", statement)
                 ):
-                    rows.append(("publisher_text", block["bbox"]))
+                    # An entirely italic legal block is already source
+                    # artwork. Splitting off its last few glyphs can reflow
+                    # just "and DOI" into the other column.
+                    fixed = all(
+                        re.search("Italic|Oblique", s.get("font", ""), re.I)
+                        for row in members
+                        for s in row.get("spans", ())
+                        if s.get("text", "").strip()
+                    )
+                    rows.append(
+                        (
+                            "publisher_identity" if fixed else "publisher_text",
+                            block["bbox"],
+                        )
+                    )
                 elif (
                     statement.startswith("Copyright:")
                     and "This is an open-access article distributed" in statement
@@ -443,7 +1054,8 @@ def _recover_source_text_rows(detections, page, height, width):
         if getattr(page, "number", None) == 1 and any(
             line["bbox"][1] < page.rect.height * 0.35
             and re.match(
-                r"^\(Received\s+\d{1,2}\s+[A-Za-z]+\s+\d{4};.{0,100}published(?: online)?\s+",
+                r"^\((?:Received\s+\d{1,2}\s+[A-Za-z]+\s+\d{4};.{0,100}published(?: online)?\s+"
+                r"|Dated:\s+[A-Za-z]+\s+\d{1,2},\s+(?:19|20)\d{2}\)$)",
                 "".join(span.get("text", "") for span in line["spans"]).strip(),
             )
             for line in lines
@@ -452,6 +1064,35 @@ def _recover_source_text_rows(detections, page, height, width):
             rows.extend(front_matter_rows(blocks, page.rect.height))
         if getattr(page, "number", None) == 0:
             rows.extend(front_matter_rows(blocks, page.rect.height))
+            # Long, justified abstracts sometimes lose just the last
+            # character of the penultimate line to a detector margin.
+            for block in blocks:
+                body = block.get("lines", ())
+                if not 7 <= len(body) <= 34 or "bbox" not in block:
+                    continue
+                left, top, right, bottom = block["bbox"]
+                ending = "".join(
+                    sp.get("text", "") for sp in body[-1].get("spans", ())
+                ).strip()
+                em = body[-1]["bbox"][3] - body[-1]["bbox"][1]
+                if (
+                    top < 0.15 * page.rect.height
+                    or bottom > 0.85 * page.rect.height
+                    or right - left < 0.46 * page.rect.width
+                    or not all(tuple(row.get("dir", (1, 0))) == (1, 0) for row in body)
+                    or not all(
+                        abs(row["bbox"][0] - left) < 2
+                        and row["bbox"][2] - left > 0.78 * (right - left)
+                        and 0.7 * em < nxt["bbox"][1] - row["bbox"][1] < 1.65 * em
+                        for row, nxt in zip(body, body[1:])
+                    )
+                    or body[-2]["bbox"][2] < right - 1.5
+                    or abs(body[-1]["bbox"][0] - left) > 2
+                    or not re.fullmatch(r"[a-zA-Z]+(?:\s+[a-z]+){1,5}\.", ending)
+                    or len(ending) > 48
+                ):
+                    continue
+                rows.append(("publisher_text", block["bbox"]))
             rows.extend(institutional_byline_rows(blocks, page.rect.height))
             rows.extend(_centered_title_endings(lines, detections, height, sx, sy))
             for block in blocks:
@@ -515,6 +1156,42 @@ def _recover_source_text_rows(detections, page, height, width):
             getattr(page, "number", None) == 0
             and top > page.rect.height * 0.7
             and re.fullmatch(
+                r"[*∗†‡]\s*See (?:the )?acknowledg(?:e)?ments for (?:the )?(?:full )?author list\.",
+                text,
+                re.I,
+            )
+            and len(line["spans"]) >= 2
+            and line["spans"][0].get("text", "").strip() in {"*", "∗", "†", "‡"}
+            and "bbox" in line["spans"][1]
+        ):
+            left = line["spans"][1]["bbox"][0]
+            kind = "publisher_text"
+        elif (
+            getattr(page, "number", None) == 0
+            and top > page.rect.height * 0.8
+            and re.fullmatch(
+                r"(?:A |The )?(?:full )?list of authors (?:and (?:their )?affiliations )?"
+                r"(?:appears|can be found|is given) at the end of (?:the |this )?(?:paper|article)\.",
+                text,
+                re.I,
+            )
+        ):
+            kind = "publisher_text"
+        elif (
+            getattr(page, "number", None) == 0
+            and top < page.rect.height * 0.48
+            and right - left < 0.4 * page.rect.width
+            and re.fullmatch(
+                r"(?:Received|Accepted|Revised): \d{1,2} [A-Za-z]{3,12} (?:19|20)\d{2}",
+                text,
+            )
+        ):
+            # The individual dates may live on separate ruled rows.
+            kind = "publisher_text"
+        elif (
+            getattr(page, "number", None) == 0
+            and top > page.rect.height * 0.7
+            and re.fullmatch(
                 r"Received: \d{1,2} [A-Za-z]+ (?:19|20)\d{2}\s+"
                 r"(?:Revised: \d{1,2} [A-Za-z]+ (?:19|20)\d{2}\s+)?"
                 r"Accepted: \d{1,2} [A-Za-z]+ (?:19|20)\d{2}",
@@ -536,6 +1213,13 @@ def _recover_source_text_rows(detections, page, height, width):
             # The dot in a printed domain may be missing from the text
             # layer. Preserve those glyphs and their clickable annotation.
             kind = "publisher_identity"
+        elif re.fullmatch(
+            r"(?:Extended data|Supplementary (?:information|material)) "
+            r"(?:is|are) available for this (?:paper|article) at",
+            text,
+            re.I,
+        ):
+            kind = "publisher_text"
         elif top > page.rect.height * 0.87 and re.fullmatch(
             r"Authorized licensed use limited to:.{4,240}Restrictions apply\.", text
         ):
@@ -1104,6 +1788,43 @@ def _recover_table_note_lines(detections, source_page, height: int, width: int):
     scale_x = width / source_page.rect.width
     scale_y = height / source_page.rect.height
     blocks = source_page.get_text("dict")["blocks"]
+    # A single table note can run past both edges of its detected box.
+    # Match the source baseline and the lower edge of the same table.
+    for block in blocks:
+        rows = block.get("lines", ())
+        if len(rows) != 1 or tuple(rows[0].get("dir", (1, 0))) != (1, 0):
+            continue
+        row = rows[0]
+        text = "".join(s.get("text", "") for s in row["spans"]).strip()
+        if not text.endswith(".") or len(re.findall(r"\b[a-z]{3,}\b", text)) < 8:
+            continue
+        x, top, right, bottom = row["bbox"]
+        left, end = x * scale_x, right * scale_x
+        low, high = height - bottom * scale_y, height - top * scale_y
+        em = high - low
+        if not any(
+            d.class_name == "table"
+            and 0 < d.bounds[1] - high < 1.8 * em
+            and abs(d.bounds[0] - left) < em
+            for d in detections
+        ):
+            continue
+        for i, d in enumerate(recovered):
+            a, b, c, e = d.bounds
+            if (
+                d.class_name == "table_footnote"
+                and left < a < c < end
+                and c - a > 0.50 * (end - left)
+                and abs(b - low) < 0.4 * em
+                and abs(e - high) < 0.4 * em
+            ):
+                recovered[i] = _LayoutDetection(
+                    d.value,
+                    d.class_name,
+                    (max(0, int(left) - 1), b, min(width - 1, int(end) + 1), e),
+                    d.confidence,
+                )
+                break
     # Two nearly coincident boxes can cut the continuation of a note
     # halfway through a sentence. Use complete physical lines when the
     # label, indent and terminal punctuation confirm one continuous note.
@@ -1281,12 +2002,28 @@ def _recover_abandoned_prose(
         )
         equation_lead_in = (
             3 <= len(selected) <= 18
-            and re.search(
-                r"\b(?:is|are|can\s+be|may\s+be)\s+"
-                r"(?:given|defined|written|expressed|obtained)\s+"
-                r"(?:by|as|in\s+the\s+form)\s*[:.]?$",
-                text,
-                re.IGNORECASE,
+            and (
+                re.search(
+                    r"\b(?:is|are|can\s+be|may\s+be)\s+"
+                    r"(?:given|defined|written|expressed|obtained)\s+"
+                    r"(?:by|as|in\s+the\s+form)\s*[:.]?$",
+                    text,
+                    re.IGNORECASE,
+                )
+                or (
+                    re.fullmatch(
+                        r"(?:by|with|from|using) the (?:[A-Za-z-]+ ){0,3}[A-Za-z]{4,}:?",
+                        text,
+                    )
+                    and any(
+                        other.class_name == "plain text"
+                        and max(
+                            abs(a - b) for a, b in zip(other.bounds, detection.bounds)
+                        )
+                        < 4
+                        for other in detections
+                    )
+                )
             )
             and any(
                 other.class_name == "isolate_formula"
@@ -1340,6 +2077,7 @@ def _build_layout_mask(
             "source_table_caption": "table_caption",
             "source_table_text": "table_cell",
             "source_table_note": "table_footnote",
+            "source_prose_note": "footnote",
         }.get(detection.class_name, detection.class_name)
         for detection in detections
     }
@@ -1429,7 +2167,18 @@ def _build_layout_mask(
             )
     # Source font ascenders/descenders overlap adjacent rows. Verified linked
     # title glyphs take priority over the neighbouring author-row rectangle.
-    for detection in detections:
+    # Numbered address rows include the tops of raised affiliation numbers.
+    # With overlapping rectangles, the glyph origin belongs to the higher
+    # row. Paint only the postal slots from bottom to top to preserve that
+    # ownership without changing precedence for unrelated detections.
+    postal = iter(
+        sorted(
+            (d for d in detections if d.class_name == "postal_affiliation"),
+            key=lambda d: d.bounds[3],
+        )
+    )
+    for entry in detections:
+        detection = next(postal) if entry.class_name == "postal_affiliation" else entry
         if detection.class_name in {
             "publisher_text",
             "publication_dates",
@@ -1444,6 +2193,7 @@ def _build_layout_mask(
             "source_table_caption",
             "source_table_text",
             "source_table_note",
+            "source_prose_note",
         }:
             _paint_layout_region(
                 layout_box,
@@ -1820,6 +2570,7 @@ def translate_patch(
     obj_patch = {}
     interpreter = PDFPageInterpreterEx(rsrcmgr, device, obj_patch)
     selected_pages = set(_selected_page_numbers(doc_zh, pages))
+    device.verified_math_codes = verified_math_mappings(doc_zh, selected_pages)
     total_pages = len(selected_pages)
     tracker = _progress_tracker or TranslationProgressTracker(
         total_pages, progress_callback
@@ -1827,6 +2578,7 @@ def translate_patch(
     device.page_translation_callback = lambda number: tracker.emit(
         "translating", number
     )
+    device.preservation_callback = tracker.preserve
     preview_renderer = None
     page_numbers_by_xref: dict[int, int] = {}
 
@@ -1905,6 +2657,10 @@ def translate_patch(
                 tracker.emit("analyzing", pageno + 1)
                 page.pageno = pageno
                 if ultrafast:
+                    if unsafe_ocr_overlay(doc_zh[pageno]):
+                        tracker.preserve(pageno + 1, 1, "unmasked_scan")
+                        direct_page_completed(pageno + 1, doc_zh[pageno])
+                        continue
                     if not text_items.get(pageno):
                         direct_page_completed(pageno + 1, doc_zh[pageno])
                         continue
@@ -1923,6 +2679,12 @@ def translate_patch(
                     )
                     if scan_background is not None:
                         device.scan_backgrounds[page.pageno] = scan_background
+                    elif not (ocr_pages and pageno in ocr_pages) and unsafe_ocr_overlay(
+                        doc_zh[pageno]
+                    ):
+                        tracker.preserve(pageno + 1, 1, "unmasked_scan")
+                        direct_page_completed(pageno + 1, doc_zh[pageno])
+                        continue
                     page_layout = model.predict(image, imgsz=int(pix.height / 32) * 32)[
                         0
                     ]
@@ -1935,6 +2697,7 @@ def translate_patch(
                             noto,
                             thread,
                             cancellation_event,
+                            on_preserve=tracker.preserve,
                         )
                         direct_page_completed(pageno + 1, doc_zh[pageno])
                         continue
@@ -2052,11 +2815,18 @@ def translate_stream(
         if ultrafast:
             raise ValueError("--ultrafast requires fast mode")
         from pdf2zh.precise import translate_precise
+        from pdf2zh.precise_output import FastRepair
 
         def repair_pages(numbers):
             # Retain the user's provider, model, cache, concurrency and
             # cancellation event. Only the flagged pages need a second layout.
-            return translate_stream(
+            preserved = []
+
+            def record_repairs(event):
+                if event.phase == "complete":
+                    preserved.extend(event.preserved)
+
+            candidate = translate_stream(
                 stream,
                 pages=numbers,
                 lang_in=lang_in,
@@ -2072,8 +2842,10 @@ def translate_stream(
                 skip_subset_fonts=skip_subset_fonts,
                 ignore_cache=ignore_cache,
                 mode="fast",
+                progress_callback=record_repairs,
                 **kwarg,
             )[0]
+            return FastRepair(candidate, tuple(preserved))
 
         return translate_precise(
             stream,
@@ -2220,8 +2992,25 @@ def translate_stream(
             doc_en.close()
             doc_zh = Document(stream=serialized_zh)
             doc_en = Document(stream=serialized_en)
-            doc_zh.subset_fonts(fallback=True)
-            doc_en.subset_fonts(fallback=True)
+            try:
+                subset_preserving_encodings(doc_zh)
+                subset_preserving_encodings(doc_en)
+            except MemoryError:
+                # Font subsetting is an optional space optimization. A
+                # failing subsetter may have mutated either document, so
+                # discard both and use the already translated snapshots.
+                doc_zh.close()
+                doc_en.close()
+                logger.warning(
+                    "Font subsetting ran out of memory; retaining embedded fonts"
+                )
+            if doc_zh.is_closed:
+                # Reopen after the exception traceback and the subsetter's
+                # temporary font data are no longer referenced.
+                _check_translation_cancelled(cancellation_event)
+                doc_zh = Document(stream=serialized_zh)
+                doc_en = Document(stream=serialized_en)
+            del serialized_zh, serialized_en
         _check_translation_cancelled(cancellation_event)
         serialized_at = perf_counter()
         results = (

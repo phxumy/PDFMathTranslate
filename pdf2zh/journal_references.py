@@ -469,9 +469,283 @@ def author_note_reference_rows(blocks):
             )
 
 
+def _wrapped_bibliography_start(blocks):
+    """Recover a first citation split across two short, aligned columns."""
+    candidates = []
+    for block in blocks:
+        rows = block.get("lines", ())
+        if (
+            not 2 <= len(rows) <= 9
+            or "bbox" not in block
+            or any(row.get("dir", (1, 0)) != (1, 0) for row in rows)
+        ):
+            continue
+        text = "\n".join(
+            "".join(s.get("text", "") for s in row.get("spans", ())).strip()
+            for row in rows
+        )
+        if re.search(r"^\[[12]\]\s*[A-Z]\.\s*[A-Z]", text, re.M):
+            candidates.append((text, block["bbox"]))
+    for first, left in candidates:
+        if not (
+            first.startswith("[1]")
+            and len(re.findall(r"\b[A-Z]\.", first)) >= 3
+            and re.search(r"\b[A-Za-z]{3,}$", first)
+            and not re.search(r"\((?:19|20)\d{2}\)", first)
+        ):
+            continue
+        for continuation, right in candidates:
+            if (
+                0 < right[0] - left[2] < (left[2] - left[0]) * 0.4
+                and abs(right[1] - left[1]) <= 2
+                and abs(right[3] - left[3]) <= 12
+                and re.search(
+                    r"\b\d{2,8}\s*\((?:19|20)\d\d\)\.\s*\n\[2\]\s*[A-Z]\.", continuation
+                )
+                and not re.search(r"[=<>]", continuation)
+            ):
+                yield "source_numbered_reference", left
+                yield "source_numbered_reference", right
+                break
+
+
+def _join_numbered_blocks(blocks):
+    """Join physically adjacent parts of the same numbered column.
+
+    PDF producers sometimes break immediately before a journal locator.
+    A continuation must not be mistaken for the beginning of a new title.
+    """
+    pending = None
+    final_number = None
+    for block in blocks:
+        lines = block.get("lines", ())
+        entries = []
+        if "bbox" in block and len(lines) >= 4:
+            for line in lines:
+                value = "".join(s.get("text", "") for s in line.get("spans", ()))
+                if match := re.match(r"^\s*\[(\d{1,4})\]\s*[A-ZÀ-Þ]", value):
+                    entries.append(int(match[1]))
+        if len(entries) < 3:
+            if pending is not None:
+                yield pending
+                pending = None
+            yield block
+            continue
+        if pending is not None:
+            a, b, c, d = pending["bbox"]
+            x, y, u, v = block["bbox"]
+            size = lines[0]["spans"][0].get("size", 0)
+            if (
+                entries[0] == final_number + 1
+                and size > 0
+                and abs(a - x) < 0.6 * size
+                and abs(c - u) < 5 * size
+                and -0.3 * size < y - d < 0.8 * size
+                and len(pending["lines"]) + len(lines) <= 420
+            ):
+                pending = {
+                    "bbox": (min(a, x), b, max(c, u), v),
+                    "lines": [*pending["lines"], *lines],
+                }
+                final_number = entries[-1]
+                continue
+            yield pending
+        pending = block
+        final_number = entries[-1]
+    if pending is not None:
+        yield pending
+
+
+def numbered_venue_rows(blocks):
+    """Preserve numbered records that contain only names and publication data.
+
+    Require both the typography of a citation and a run of complete records.
+    A normal article title in roman type does not pass the byline check.
+    """
+    for block in blocks:
+        rows = block.get("lines", ())
+        if len(rows) < 5 or "bbox" not in block:
+            continue
+        labels = [
+            "".join(s.get("text", "") for s in row.get("spans", ())).strip()
+            for row in rows
+        ]
+        starts = [
+            (i, int(m[1]))
+            for i, text in enumerate(labels)
+            if (m := re.match(r"^(\d{1,3})\.\s+[A-ZÀ-Þ]\.", text))
+        ]
+        if len(starts) < 5 or any(b[1] != a[1] + 1 for a, b in zip(starts, starts[1:])):
+            continue
+        first = starts[0][0]
+        if first and labels[first - 1].casefold() not in {"references", "bibliography"}:
+            continue
+        if not first and starts[0][1] == 1 and len(starts) < 8:
+            continue
+        left = rows[first]["bbox"][0]
+        if any(
+            not row["spans"]
+            or tuple(row.get("dir", (1, 0))) != (1, 0)
+            or abs(row["bbox"][0] - left) > 1.5
+            for row in rows[first:]
+        ):
+            continue
+        entries = [i for i, _ in starts] + [len(rows)]
+        for begin, end in zip(entries, entries[1:]):
+            if end - begin > 4:
+                break
+            spans = [s for row in rows[begin:end] for s in row["spans"]]
+            parts = [i for i, s in enumerate(spans) if s.get("flags", 0) & 2]
+            if not parts or parts != list(range(parts[0], parts[-1] + 1)):
+                break
+            prefix = "".join(s["text"] for s in spans[: parts[0]]).strip()
+            tail = "".join(s["text"] for s in spans[parts[-1] + 1 :]).strip()
+            if not (
+                re.search(r",\s*(?:in)?$", prefix)
+                and not re.search(r"\b[a-z]{4,}\s+[a-z]{4,}\b", prefix)
+                and re.fullmatch(
+                    rf"[,.\s]+(?:[A-Za-z0-9–., \-]{{0,70}})\({_YEAR}\)\.", tail
+                )
+            ):
+                break
+        else:
+            yield "publisher_identity", (
+                left,
+                rows[first]["bbox"][1],
+                max(l["bbox"][2] for l in rows[first:]),
+                rows[-1]["bbox"][3],
+            )
+
+
+def numbered_column_entries(blocks):
+    """Split a printed column into independently anchored citations.
+
+    Require a run of consecutive, hanging, dated records in one column.
+    Preserve text that continues from the preceding column as its own
+    fragment. An occasional numbered equation note is a separate entry.
+    """
+    for block in _join_numbered_blocks(blocks):
+        rows = block.get("lines", ())
+        if not 10 <= len(rows) <= 420 or "bbox" not in block:
+            continue
+        if any(tuple(l.get("dir", (1, 0))) != (1, 0) for l in rows):
+            continue
+        labels = [
+            "".join(s.get("text", "") for s in row["spans"]).strip() for row in rows
+        ]
+        starts = [
+            (i, int(m[1]))
+            for i, label in enumerate(labels)
+            if (m := re.match(r"^\[(\d{1,4})\]", label))
+        ]
+        style = "brackets"
+        if not starts:
+            # The marker may be the only text in a PDF line. Use the
+            # physical margin to reject volume numbers and page ranges in
+            # the continuation lines, even when those begin with digits.
+            style = "dot"
+            starts = [
+                (i, int(m[1]))
+                for i, label in enumerate(labels)
+                if (m := re.match(r"^(\d{1,4})\.(?:\s|$)", label))
+                and abs(rows[i]["bbox"][0] - block["bbox"][0]) < 1.5
+            ]
+        if not starts:
+            style = "raised"
+            starts = [
+                (i, int(m[1]))
+                for i, label in enumerate(labels)
+                if (
+                    m := re.match(r"^(\d{1,3})(?=[A-ZÀ-Þ](?:\.|[\w’'-]{1,48},))", label)
+                )
+                and len(rows[i]["spans"]) >= 2
+                and rows[i]["spans"][0].get("text", "").strip() == m[1]
+                and 0
+                < rows[i]["spans"][0].get("size", 0)
+                < 0.85 * rows[i]["spans"][1].get("size", 0)
+            ]
+        if len(starts) < 5 or any(b[1] != a[1] + 1 for a, b in zip(starts, starts[1:])):
+            continue
+        # A raised citation number is smaller than the body. Measure
+        # line spacing and hanging indents in the body font's em.
+        face = 1 if style == "raised" else 0
+        em = rows[starts[0][0]]["spans"][face].get("size", 0)
+        left, _, right, _ = block["bbox"]
+        if not em or not 13 * em < right - left < 70 * em:
+            continue
+        markers = [i for i, _ in starts]
+        if any(
+            abs(rows[i]["bbox"][0] - left) > 0.8 * em
+            or abs(rows[i]["spans"][face].get("size", 0) - em) > 0.15 * em
+            for i in markers
+        ):
+            continue
+        ends = markers[1:] + [len(rows)]
+        hanging = dated = 0
+        bounds = []
+        author = {
+            "brackets": (
+                r"^\[\d+\]\s*(?:[A-ZÀ-Þ]\.|[A-ZÀ-Þ][\w’'-]{1,48}\s+"
+                r"[A-Z](?=[ ,.\-]))"
+            ),
+            "dot": r"^\d+\.\s+(?:[A-ZÀ-Þ][\w’' -]{1,42},\s*[A-ZÀ-Þ]\.|[A-ZÀ-Þ]\.)",
+            "raised": r"^\d+[A-ZÀ-Þ](?:\.|[\w’'-]{1,48},)",
+        }[style]
+        for i, end in zip(markers, ends):
+            section = " ".join(labels[i:end])
+            if re.match(author, section) and re.search(rf"\b{_YEAR}\b", section):
+                dated += 1
+            head = rows[i]["bbox"]
+            if any(
+                0.7 * em < line["bbox"][1] - head[1] < 1.9 * em
+                and (0.4 if style == "raised" else 0.7) * em
+                < line["bbox"][0] - head[0]
+                < 3.2 * em
+                for line in rows[i + 1 : end]
+            ):
+                hanging += 1
+            top = min(l["bbox"][1] for l in rows[i:end])
+            bottom = max(l["bbox"][3] for l in rows[i:end])
+            bounds.append((left, top, right, bottom))
+        if min(dated, hanging) < 0.65 * len(starts):
+            continue
+        if markers[0] and not (
+            markers[0] == 1 and labels[0].casefold() in {"references", "bibliography"}
+        ):
+            prefix = rows[: markers[0]]
+            if (
+                len(prefix) > 12
+                or min(row["bbox"][0] for row in prefix) < left + 0.6 * em
+            ):
+                continue
+            bounds.insert(
+                0,
+                (
+                    left,
+                    min(l["bbox"][1] for l in prefix),
+                    right,
+                    max(l["bbox"][3] for l in prefix),
+                ),
+            )
+        if any(a[3] > b[1] + 0.22 * em for a, b in zip(bounds, bounds[1:])):
+            continue
+        # The descenders of one row and ascenders of the following row
+        # can overlap slightly. Use a shared boundary, so an italic tag
+        # or a superscript keeps its own citation's region.
+        for i, (x, t, r, b) in enumerate(bounds):
+            if i and bounds[i - 1][3] > t:
+                t = (t + bounds[i - 1][3]) / 2
+            if i + 1 < len(bounds) and b > bounds[i + 1][1]:
+                b = (b + bounds[i + 1][1]) / 2
+            yield "source_numbered_reference", (x, t, r, b)
+
+
 def hanging_reference_rows(blocks):
     """Return separate boxes for repeated initials-first hanging entries."""
     yield from _labelled_volumes(blocks)
+    yield from _wrapped_bibliography_start(blocks)
+    yield from numbered_venue_rows(blocks)
+    yield from numbered_column_entries(blocks)
     records = []
     for block in blocks:
         lines = block.get("lines", ())

@@ -68,6 +68,8 @@ def test_matching_marker_is_resolved_only_for_reflowed_prose_and_always_cleared(
         ({"layout_class": 0}, False),
         ({"region_kind": "figure"}, False),
         ({"region_kind": "table"}, False),
+        ({"region_kind": "publisher_text"}, True),
+        ({"region_kind": "publisher_text", "unchanged": True}, False),
     ],
 )
 def test_form_xobject_prose_reflow_protects_unchanged_and_graphics(case, removed):

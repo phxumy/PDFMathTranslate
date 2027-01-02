@@ -21,6 +21,8 @@ class TranslationProgress:
     elapsed_seconds: float
     eta_low_seconds: float | None = None
     eta_high_seconds: float | None = None
+    # The external Precise translator only has a request ID, no page number.
+    preserved: tuple[tuple[int | None, int, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -57,6 +59,11 @@ class TranslationProgressTracker:
         self.last_completion = self.started_at
         self.samples: deque[float] = deque(maxlen=8)
         self.completed_page_numbers: set[int] = set()
+        self.preserved: list[tuple[int | None, int, str]] = []
+
+    def preserve(self, page_number: int | None, paragraph: int, reason: str):
+        """One-based source positions only. No document or model text."""
+        self.preserved.append((page_number, paragraph, reason))
 
     def emit(self, phase: str, current_page: int | None = None):
         now = self.clock()
@@ -81,6 +88,7 @@ class TranslationProgressTracker:
             elapsed_seconds=max(0.0, now - self.started_at),
             eta_low_seconds=low,
             eta_high_seconds=high,
+            preserved=tuple(self.preserved),
         )
         if self.callback:
             self.callback(event)

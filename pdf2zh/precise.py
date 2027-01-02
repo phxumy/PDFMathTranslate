@@ -19,6 +19,8 @@ from time import monotonic, sleep
 from filelock import FileLock
 
 from pdf2zh import openai_access
+from pdf2zh.codex_errors import CodexTranslationValidationError
+from pdf2zh.content_contract import ContentContract
 from pdf2zh.converter import create_translation_service
 from pdf2zh.precise_output import finish_precise_outputs, pages_to_repair
 from pdf2zh.precise_source import PreciseSource
@@ -142,12 +144,25 @@ def _run_job(python, job, translator, tracker, caller_cancelled, stopped, source
                     [{"role": "user", "content": event["text"]}],
                     translator.options,
                 )
-            elif source is not None:
-                text = source.translate(translator, event["text"])
-                source.record(event["text"], text)
-            else:
-                text = translator.translate(event["text"])
-            return text
+                # The worker's LLM channel carries whole prompts and JSON,
+                # not a paragraph pair that can be compared here.
+                return text, None
+            original = event["text"]
+            contract = ContentContract.capture(original, {})
+            try:
+                text = (
+                    source.translate(translator, original)
+                    if source is not None
+                    else translator.translate(original)
+                )
+            except CodexTranslationValidationError:
+                return original, "validation_failed"
+            problem = contract.violation(text, {})
+            if problem:
+                return original, problem
+            if source is not None:
+                source.record(original, text)
+            return text, None
 
         def send(message):
             process.stdin.write(json.dumps(message, ensure_ascii=True) + "\n")
@@ -198,8 +213,15 @@ def _run_job(python, job, translator, tracker, caller_cancelled, stopped, source
                 elif kind == "plan" and source is not None:
                     source.plan(event["texts"])
                 elif kind == "reply":
-                    text = event["future"].result()
+                    text, problem = event["future"].result()
                     for request_id in in_flight.pop(event["key"]):
+                        if problem:
+                            tracker.preserve(None, request_id, problem)
+                            logger.warning(
+                                "Precise kept source request %s (%s)",
+                                request_id,
+                                problem,
+                            )
                         send({"id": request_id, "text": text})
                 elif kind == "progress":
                     value = max(0, min(100, float(event["percent"] or 0)))
@@ -337,6 +359,7 @@ def translate_precise(
             evidence.translations if evidence else {},
             alternative,
             issues,
+            on_preserve=tracker.preserve,
         )
         for data in outputs:
             with Document(stream=data) as doc:

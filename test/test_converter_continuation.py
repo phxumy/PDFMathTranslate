@@ -224,6 +224,23 @@ class ConverterContinuationTests(unittest.TestCase):
         self.assertEqual(page3.overrides, [])
         self.assertEqual(page4.overrides, [])
 
+    def test_wavelength_cannot_be_moved_across_a_page_boundary(self) -> None:
+        class Relocating(FakeContinuationTranslator):
+            def translate_continuation_fragments(self, texts, contexts, *, join_kind):
+                self.calls.append((texts, contexts, join_kind))
+                return ["在 1550 nm 处有超过 50 dB 的", "抑制能力。"]
+
+        translator = Relocating()
+        converter = converter_with(translator)
+        left, right, _ = yan_chain()
+        left.sstk[0] = "The optical detector also provides more than 50 dB of"
+        right.sstk[0] = "rejection at 1550 nm. Other measurements were performed later."
+        right.sstk = right.sstk[:1]
+        right.pstk = right.pstk[:1]
+        converter._prepare_continuation_overrides(left, right)
+        self.assertEqual(len(translator.calls), 1)
+        self.assertFalse(left.overrides or right.overrides)
+
     def test_multiple_overrides_restore_to_their_original_segment(self) -> None:
         translator = FakeContinuationTranslator()
         converter = converter_with(translator)

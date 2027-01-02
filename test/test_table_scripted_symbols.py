@@ -42,3 +42,14 @@ def test_neighboring_header_releases_while_scripted_symbol_is_preserved():
     mapping, kinds = recover(symbol + header, [detection("table", (0, 450, 599, 550))])
     assert set(mapping) == {id(ch) for ch in header}
     assert {kinds[value] for value in mapping.values()} == {"table_cell"}
+
+
+def test_tensor_operand_is_not_a_first_person_pronoun():
+    for text in ("I⊗Clifford1", "Clifford1⊗I", "Clifford1⊗Clifford1"):
+        chars = run(text, y=500, font="Times-Roman", size=9)
+        header = run("Experimental value", x=175, y=500, font="Times-Roman", size=9)
+        mapping, kinds = recover(
+            chars + header, [detection("table", (0, 450, 599, 550))]
+        )
+        assert set(mapping) == {id(ch) for ch in header}
+        assert {kinds[value] for value in mapping.values()} == {"table_cell"}

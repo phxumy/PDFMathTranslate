@@ -23,6 +23,21 @@ class CodexOutputError(RuntimeError):
 class CodexTranslationValidationError(CodexOutputError):
     """Bounded content retries failed; no complete translation can be published."""
 
+    def attach_results(self, batch, results):
+        # Results can only be consumed by the very same batch. Nested
+        # requests and split chunks need not have the same order or size.
+        # Keep all text out of the error message and exception arguments.
+        self._batch = batch
+        self._validated = tuple(results)
+        return self
+
+    def results_for(self, batch):
+        return (
+            getattr(self, "_validated", None)
+            if getattr(self, "_batch", None) is batch
+            else None
+        )
+
 
 def codex_cli_error(returncode: int, detail: str) -> CodexExecutionError:
     """Classify only a terminal CLI error line, never words in its echoed prompt."""

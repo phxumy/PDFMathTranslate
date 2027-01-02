@@ -3,9 +3,8 @@
 from datetime import datetime
 import html
 import json
-from pathlib import Path
 
-from pdf2zh.translation_history import HistoryStore
+from pdf2zh.translation_history import HistoryStore, preserved_count
 from pdf2zh.cache import cache_information, clear_translation_cache
 from pdf2zh.app_update import update_manager
 
@@ -27,11 +26,19 @@ def local_time(value):
     )
 
 
+def _status(record):
+    if record["status"] == "completed" and (record.get("progress") or {}).get(
+        "preserved"
+    ):
+        return "已完成（需复核）"
+    return LABELS.get(record["status"], record["status"])
+
+
 def refresh_history():
     records = HistoryStore().list()
     choices = [
         (
-            f"{local_time(r['started_at'])} · {LABELS.get(r['status'],r['status'])} · {r['filename']}",
+            f"{local_time(r['started_at'])} · {_status(r)} · {r['filename']}",
             r["id"],
         )
         for r in records
@@ -52,12 +59,16 @@ def history_detail(task_id):
     duration = int(r.get("elapsed_seconds", 0))
     lines = [
         f"### {esc(article.get('title') or r['filename'])}",
-        f"**{LABELS.get(r['status'],r['status'])}** · 翻译耗时 {duration//60} 分 {duration%60:02d} 秒",
+        f"**{_status(r)}** · 翻译耗时 {duration//60} 分 {duration%60:02d} 秒",
         f"作者：{esc(article.get('authors'))}　期刊：{esc(article.get('journal'))}　年份：{esc(article.get('year'))}",
         f"输入：{local_time(r.get('input_at'))}　开始：{local_time(r['started_at'])}　结束：{local_time(r.get('finished_at'))}",
     ]
     progress = r.get("progress") or {}
     if progress:
+        if preserved := progress.get("preserved"):
+            lines.append(
+                f"**需复核** · {preserved_count(preserved)}保留原文，位置与原因见下方日志。"
+            )
         lines.append(
             f"最后进度：原文第 {progress.get('current_page') or '—'} 页，已完成 {progress.get('completed_pages',0)}/{progress.get('total_pages',0)} 页；阶段 {esc(progress.get('phase'))}。"
         )

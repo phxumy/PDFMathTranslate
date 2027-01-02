@@ -39,7 +39,7 @@ Windows 10/11 x64 用户可以直接下载带离线版面资源的桌面包，�
 
 详细步骤、SHA-256 校验和故障排查参阅[桌面工作台说明](./DESKTOP_APP_zh-CN.md)。
 
-`.7.9` 发布包包含经过哈希校验的官方稳定版 Codex CLI 0.180.0，不包含账号、套餐额度、
+`.8` 发布包包含经过哈希校验的 Codex CLI 0.180.0，不包含账号、套餐额度、
 Codex 登录凭据、用户论文、API Key 或翻译缓存。登录和账户规则以
 [OpenAI 官方 Codex CLI 说明](https://developers.openai.com/codex/cli)为准。
 
@@ -72,7 +72,7 @@ pdf2zh -i
 
 - `CODEX_MODEL` 使用精确 ID，例如 `gpt-6-luna`、`gpt-6.2-sol`、`gpt-6.3-astra` 或 `gpt-6.1-terra`，程序将它原样传给 CLI。留空则不传 `--model`，具体自动选择由所选 CLI 决定。
 - GPT-6 Luna 支持 `max`。当前翻译后端允许 `none`、`low`、`medium`、`high`、`xhigh`、`max`；从 `.5` 起，推理强度留空使用 `low`，不是旧文档写的 `none`。模型自身的支持范围仍需核对。
-- `.7.9` 内置官方稳定版 CLI `0.180.0`，`CODEX_BIN=codex` 或留空会优先选择它。若使用其他 CLI，填写完整路径并核对 `--version`。
+- `.8` 内置 CLI `0.180.0`，`CODEX_BIN=codex` 或留空会优先选择它。若使用其他 CLI，填写完整路径并核对 `--version`。
 - 可点击“刷新模型与推理强度”读取所选 CLI 的目录，实际可用性由当前账户与工作区决定。
 - `CODEX_PROFILE` 一般留空；`CODEX_TIMEOUT` 默认 120 秒。`RetryError` 是外层重试提示，应读取内部错误；延长超时不能修复 HTTP 400 的模型拒绝。
 

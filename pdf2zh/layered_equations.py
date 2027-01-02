@@ -7,6 +7,7 @@ from collections import Counter
 from itertools import groupby
 
 from pdfminer.layout import LTLine
+from pdf2zh.glyphs import math_text
 
 
 def _base(char):
@@ -16,6 +17,31 @@ def _base(char):
 
 def _word(group):
     return "".join(c.get_text() for c in group)
+
+
+def _layered_measurement(base, marks, em, baseline):
+    """Accept a quantified relation whose units and powers occupy separate layers."""
+    value = _word(base)
+    match = re.fullmatch(
+        r"[A-Za-zΑ-ω][<>=≤≥≈]\d+(?:\.\d+)?×10((?:[A-Z][a-z]?){1,4})",
+        value,
+    )
+    if not match:
+        return False
+    # A signed power must start at the right edge of 10. Ignore
+    # subscripts of the variable to the left of the relation.
+    zero = base[match.start(1) - 1]
+    indices = [c for c in marks if c.size < 0.84 * em and c.x0 > zero.x0]
+    if not (indices and -0.16 * em < indices[0].x0 - zero.x1 < 0.20 * em):
+        return False
+    if any(not 0.20 * em < _base(c) - baseline < 0.72 * em for c in indices):
+        return False
+    power = [c for c in indices if c.x0 < base[match.start(1)].x0]
+    return bool(
+        re.fullmatch("[−+\\-]?\\d{1,3}", _word(power))
+        and all(c.get_text() in "−+-0123456789" for c in indices)
+        and all(abs(_base(c) - baseline) < 0.12 * em for c in base)
+    )
 
 
 def interleaved_math_ids(chars):
@@ -88,7 +114,9 @@ def interleaved_math_ids(chars):
         )
         if "exp" in upright:
             upright = re.sub(r"(?<=[−-])i", "", upright)
-        if re.search(r"[a-zA-Z]", re.sub(r"exp|Tr|ln|log|cos|sin|tan", "", upright)):
+        if re.search(
+            r"[a-zA-Z]", re.sub(r"exp|Tr|ln|log|cos|sin|tan", "", upright)
+        ) and not _layered_measurement(base, marks, em, baseline):
             continue
         if any(text.count(a) != text.count(b) for a, b in ("()", "[]", "{}")):
             continue
@@ -462,7 +490,220 @@ def assemble_indexed_expressions(texts, paragraphs, formulas, owners, lines, gly
                     )
 
 
-def assemble_split_roots(texts, paragraphs, formulas, owners, lines, glyphs):
+def _nested_expression(
+    texts, paragraphs, pid, marks, pos, formulas, owners, lines, prose
+):
+    """Rejoin a physically enclosed radicand or matrix element.
+
+    The source can draw a roof or a delimiter before all its operands.
+    Require a verified closing glyph and recover each intervening scalar
+    from its actual position, without accepting free text between tokens.
+    """
+    first = marks[pos]
+    k = int(first[1])
+    head = formulas[k]
+    if not head:
+        return False
+    roof = [c for c in head if math_text(c) == "‾"]
+    bra = math_text(head[0]) == "⟨" and any(math_text(c) == "|" for c in head)
+    if len(roof) < 2 and not bra:
+        return False
+    base = roof[0] if roof else head[0]
+    em = base.size
+    if em <= 0:
+        return False
+    y = _base(base)
+    if roof:
+        lo = min(c.x0 for c in roof)
+        hi = max(c.x1 for c in roof)
+        if any(abs(_base(c) - y) > 0.06 * em for c in roof):
+            return False
+    else:
+        lo = head[0].x0
+        hi = lo + 10 * em
+    chain = list(head)
+    scalars = []
+    positions = []
+    original = texts[pid]
+    for j in range(pos + 1, min(pos + 7, len(marks))):
+        mark = marks[j]
+        n = int(mark[1])
+        between = original[marks[j - 1].end() : mark.start()].strip()
+        if (
+            n >= len(formulas)
+            or owners[n] != pid
+            or lines[n]
+            or not formulas[n]
+            or original.count(mark[0]) != 1
+            or not re.fullmatch(r"[A-Za-z]?|\d{1,3}", between)
+        ):
+            return False
+        scalars.extend(between)
+        positions.extend([len(chain)] * len(between))
+        chain.extend(formulas[n])
+        if roof:
+            if not any(
+                math_text(c) == "√"
+                and abs(_base(c) - y) < 0.12 * em
+                and abs(c.x1 - lo) < 0.14 * em
+                for c in formulas[n]
+            ):
+                continue
+            low, high = y - 1.4 * em, y - 0.36 * em
+        else:
+            if math_text(chain[-1]) != "⟩":
+                continue
+            hi = chain[-1].x1
+            low, high = y - 0.15 * em, y + 0.15 * em
+        if (
+            not scalars
+            or hi - lo > 10 * em
+            or any(
+                c.x0 < lo - 2 * em
+                or c.x1 > hi + 1.4 * em
+                or abs(_base(c) - y) > 1.7 * em
+                or abs(c.matrix[1]) + abs(c.matrix[2]) > 0.01
+                for c in chain
+            )
+        ):
+            return False
+        seen = {id(c) for c in chain}
+        body = sorted(
+            (
+                c
+                for c in prose[pid]
+                if id(c) not in seen
+                and lo <= (c.x0 + c.x1) / 2 <= hi
+                and low < _base(c) < high
+                and 0.85 * em < c.size < 1.15 * em
+                and c.get_text().strip()
+            ),
+            key=lambda c: c.x0,
+        )
+        if (
+            len(body) != len(scalars)
+            or _word(body) != "".join(scalars)
+            or any(abs(c.matrix[1]) + abs(c.matrix[2]) > 0.01 for c in body)
+        ):
+            return False
+        for index, c in reversed(list(zip(positions, body, strict=True))):
+            chain.insert(index, c)
+        formulas[k] = chain
+        used = set(map(id, body))
+        prose[pid] = [c for c in prose[pid] if id(c) not in used]
+        _replace(texts, paragraphs, pid, first.start(), mark.end(), first[0])
+        return True
+    return False
+
+
+def bind_overprinted_marks(texts, paragraphs, formulas, owners, lines, prose):
+    """Keep a printed, overlaid glyph with its italic base, never a literal prefix."""
+    for pid, text in enumerate(texts):
+        if paragraphs[pid].region_kind not in {
+            "plain text",
+            "figure_caption",
+            "table_caption",
+            "footnote",
+        }:
+            continue
+        # Separators may be painted after *all* letters of an index.
+        # Return only subscript-sized commas in the exact physical gaps.
+        for m in reversed(list(re.finditer(r"\{v(\d+)\}(,{2,5})(?=\s|$)", text))):
+            n = int(m[1])
+            if (
+                n >= len(formulas)
+                or owners[n] != pid
+                or lines[n]
+                or text.count(f"{{v{n}}}") != 1
+            ):
+                continue
+            run = formulas[n]
+            count = len(m[2]) + 1
+            if len(run) <= count:
+                continue
+            subs = run[-count:]
+            em = run[0].size
+            if not all(
+                math_text(c).isalnum()
+                and 0.5 * em < c.size < 0.83 * em
+                and 0.12 * em < _base(run[0]) - _base(c) < 0.44 * em
+                and abs(c.matrix[1]) + abs(c.matrix[2]) < 0.01
+                and abs(_base(c) - _base(subs[0])) < 0.05 * em
+                for c in subs
+            ):
+                continue
+            pairs = []
+            for a, b in zip(subs, subs[1:]):
+                gap = [
+                    c
+                    for c in prose[pid]
+                    if c.get_text() == ","
+                    and abs(c.size - a.size) < 0.07 * em
+                    and abs(_base(c) - _base(a)) < 0.05 * em
+                    and -0.04 * em < c.x0 - a.x1 < 0.15 * em
+                    and -0.04 * em < b.x0 - c.x1 < 0.15 * em
+                    and abs(c.matrix[1]) + abs(c.matrix[2]) < 0.01
+                ]
+                if len(gap) != 1:
+                    break
+                pairs.append(gap[0])
+            else:
+                if len(set(map(id, pairs))) != len(pairs):
+                    continue
+                for c in pairs:
+                    prose[pid].remove(c)
+                run[-count:] = sorted([*subs, *pairs], key=lambda c: c.x0)
+                _replace(texts, paragraphs, pid, m.start(), m.end(), f"{{v{n}}}")
+        text = texts[pid]
+        for m in reversed(list(re.finditer(r"\{v(\d+)\}([A-Za-z])(?=\s|$)", text))):
+            n = int(m[1])
+            if n >= len(formulas) or not formulas[n] or owners[n] != pid or lines[n]:
+                continue
+            hat = formulas[n][-1]
+            if math_text(hat) not in ("ˆ", "ˇ", "˜"):
+                continue
+            bases = [
+                c
+                for c in prose[pid]
+                if c.get_text() == m[2]
+                and re.search(r"Italic|\.I$|CMMI", str(c.fontname), re.I)
+                and abs(c.size - hat.size) < 0.1 * c.size
+                and -0.08 * c.size < _base(hat) - _base(c) < 0.5 * c.size
+                and c.x0 <= hat.x0 < hat.x1 < c.x1 + 0.05 * c.size
+                and abs(c.matrix[1]) + abs(c.matrix[2]) < 0.01
+            ]
+            if len(bases) == 1:
+                formulas[n].append(bases[0])
+                prose[pid].remove(bases[0])
+                _replace(texts, paragraphs, pid, m.start(), m.end(), m[0][:-1])
+        text = texts[pid]
+        for m in reversed(list(re.finditer(r"_\{v(\d+)\}", text))):
+            n = int(m[1])
+            if n >= len(formulas) or not formulas[n] or owners[n] != pid or lines[n]:
+                continue
+            base = formulas[n][0]
+            if not re.fullmatch("[a-zA-Z]", math_text(base)) or not re.search(
+                r"Italic|\.I$|CMMI", str(base.fontname), re.I
+            ):
+                continue
+            matches = [
+                c
+                for c in prose[pid]
+                if c.get_text() == "_"
+                and abs(c.size - base.size) < 0.1 * base.size
+                and abs(_base(c) - _base(base)) < 0.15 * base.size
+                and base.x0 < c.x0 < c.x1 < base.x1 + 0.02 * base.size
+                and abs(c.matrix[1]) + abs(c.matrix[2]) < 0.01
+            ]
+            if len(matches) == 1:
+                formulas[n].append(matches[0])
+                prose[pid].remove(matches[0])
+                _replace(texts, paragraphs, pid, m.start(), m.end(), m[0][1:])
+
+
+def assemble_split_roots(
+    texts, paragraphs, formulas, owners, lines, glyphs, prose=None
+):
     """Attach a roof made of repeated glyphs to its physically nested radicand."""
     for pid, paragraph in enumerate(paragraphs):
         if paragraph.region_kind not in {
@@ -478,6 +719,10 @@ def assemble_split_roots(texts, paragraphs, formulas, owners, lines, glyphs):
             start = marks[pos]
             i = int(start[1])
             if i >= len(formulas) or owners[i] != pid or lines[i]:
+                continue
+            if prose is not None and _nested_expression(
+                texts, paragraphs, pid, marks, pos, formulas, owners, lines, prose
+            ):
                 continue
             head = formulas[i]
             roof = [
@@ -561,6 +806,36 @@ def assemble_split_roots(texts, paragraphs, formulas, owners, lines, glyphs):
                 break
 
 
+def _state_label(first, end, glyphs, height):
+    """Return the contiguous label between a drawn bar and its ket delimiter."""
+    if not -0.15 * height < end.x0 - first.x1 < 7 * height:
+        return ()
+    label = sorted(
+        (
+            c
+            for c in glyphs
+            if c.get_text().strip()
+            and first.x0 <= (c.x0 + c.x1) / 2 < end.x0
+            and abs(_base(c) - _base(first)) < 0.09 * height
+        ),
+        key=lambda c: c.x0,
+    )
+    if not label or label[0] is not first or end.x0 - label[-1].x1 >= 0.83 * height:
+        return ()
+    if len(label) > 1 and (
+        not re.fullmatch("[01]{2,12}", _word(label))
+        or any(
+            a.fontname != b.fontname
+            or abs(a.x1 - b.x0) > 0.14 * height
+            or abs(a.size - b.size) > 0.08 * height
+            or abs(b.matrix[1]) + abs(b.matrix[2]) > 1e-5
+            for a, b in zip(label, label[1:])
+        )
+    ):
+        return ()
+    return label
+
+
 def attach_vector_state_bars(
     candidates, texts, paragraphs, formulas, owners, lines, glyphs
 ):
@@ -575,34 +850,51 @@ def attach_vector_state_bars(
         c.get_text() in {"⟩", "〉"} for group in formulas for c in group
     ):
         return
+    used = {
+        getattr(rule, "_pdf2zh_fraction_marker", None)
+        for group in lines
+        for rule in group
+    }
+    brackets = [
+        (i, c)
+        for i, run in enumerate(formulas)
+        for c in run
+        if c.get_text() in {"⟩", "〉"}
+    ]
+    proposals = []
+    claims = Counter()
     for number, (x0, y0, x1, y1) in candidates:
         height = y1 - y0
-        if not 3 <= height <= 26 or not 0.018 * height <= x1 - x0 <= 0.16 * height:
+        if (
+            number in used
+            or not 3 <= height <= 26
+            or not 0.018 * height <= x1 - x0 <= 0.16 * height
+        ):
             continue
         states = [
             c
             for c in glyphs
-            if c.get_text() in {"0", "1", "+", "−", "-", "T"}
+            if c.get_text()
+            in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "+", "−", "-", "T"}
             and -0.1 * height <= c.x0 - x1 < 0.31 * height
             and 0.62 * height < c.size < 1.32 * height
             and -0.08 * height < _base(c) - y0 < 0.4 * height
-            and abs(c.matrix[1]) < 1e-5
+            and abs(c.matrix[1]) + abs(c.matrix[2]) < 1e-5
         ]
         if len(states) != 1:
             continue
         base = states[0]
         mates = [
-            (i, c)
-            for i, run in enumerate(formulas)
-            for c in run
-            if c.get_text() in {"⟩", "〉"}
+            (i, c, label)
+            for i, c in brackets
+            if abs(c.matrix[1]) + abs(c.matrix[2]) < 1e-5
             and abs(_base(c) - _base(base)) < 0.09 * height
-            and -0.15 * height < c.x0 - base.x1 < 0.83 * height
             and 0.72 * height < c.size < 1.27 * height
+            and (label := _state_label(base, c, glyphs, height))
         ]
         if len(mates) != 1:
             continue
-        idx, end = mates[0]
+        idx, end, label = mates[0]
         pid = owners[idx]
         mark = f"{{v{idx}}}"
         if (
@@ -610,20 +902,51 @@ def attach_vector_state_bars(
             or texts[pid].count(mark) != 1
         ):
             continue
-        if any(getattr(c, "_pdf2zh_layout_class", None) == 0 for c in [base, end]):
+        if any(
+            getattr(c, "_pdf2zh_layout_class", None) == 0
+            or getattr(c, "_pdf2zh_scan_fragment", False)
+            for c in [*label, end]
+        ):
             continue
+        # Delay all edits until competing bars and labels have been
+        # counted. An ambiguous pair must not consume a prose digit.
+        keys = (("marker", number), id(end), *map(id, label))
+        proposals.append((keys, number, x0, y0, x1, y1, idx, end, label))
+        claims.update(keys)
+    for keys, number, x0, y0, x1, y1, idx, end, label in proposals:
+        if any(claims[key] != 1 for key in keys):
+            continue
+        height = y1 - y0
+        pid = owners[idx]
+        mark = f"{{v{idx}}}"
         run = formulas[idx]
-        if not any(c is base for c in run):
-            if end is not run[0] or base.get_text() not in {"0", "1"}:
+        if any(
+            c is t
+            for j, other in enumerate(formulas)
+            if j != idx
+            for c in other
+            for t in label
+        ):
+            continue
+        if not all(any(c is t for c in run) for t in label):
+            if (
+                end is not run[0]
+                or not _word(label).isdigit()
+                or any(c is t for c in run for t in label)
+            ):
                 continue
             found = re.search(
-                r"(?<![\d.])" + base.get_text() + r"\s*(?=" + re.escape(mark) + r")",
+                r"(?<![A-Za-z_\d.])"
+                + _word(label)
+                + r"\s*(?="
+                + re.escape(mark)
+                + r")",
                 texts[pid],
             )
             if not found:
                 continue
             _replace(texts, paragraphs, pid, found.start(), found.end(), "")
-            formulas[idx] = [base] + run
+            formulas[idx] = label + run
         elif any(
             c.get_text() in {"|", "∣"} and abs(c.x0 - x0) < 0.35 * height for c in run
         ):
@@ -667,15 +990,97 @@ def attach_vector_state_bars(
             _replace(texts, paragraphs, pid, pair.start(), pair.end(), f"{{v{i}}}")
 
 
-def attach_bitmap_overlines(stationary, formulas, lines, owners, texts):
-    """Associate a thin one-pixel image with its original math variable.
+def _spans_scripted_operand(rule, base, run):
+    """Prove that a rule spans one base and its smaller indices."""
+    em = base.size
+    if (
+        em <= 0
+        or abs(rule.x0 - base.x0) > 0.13 * em
+        or not 0.79 * em < rule.y0 - _base(base) < 1.24 * em
+        or not 0.60 * em < rule.x1 - rule.x0 < 3.4 * em
+        or not 0 < rule.linewidth < 0.11 * em
+    ):
+        return False
+    side = [
+        c
+        for c in run
+        if c is not base
+        and c.get_text().strip()
+        and rule.x0 <= (c.x0 + c.x1) / 2 <= rule.x1
+    ]
+    if not 1 <= len(side) <= 9 or abs(max(c.x1 for c in side) - rule.x1) > 0.16 * em:
+        return False
+    if any(
+        not 0.46 * em <= c.size <= 0.84 * em
+        or c.x0 < base.x1 - 0.14 * em
+        or not 0.12 * em <= abs(_base(c) - _base(base)) <= 0.58 * em
+        or not re.fullmatch(r"[\w,±+−-]", math_text(c))
+        or abs(c.matrix[1]) + abs(c.matrix[2]) > 0.01
+        for c in side
+    ):
+        return False
+    for raised in (True, False):
+        group = sorted(
+            (c for c in side if (_base(c) > _base(base)) == raised), key=lambda c: c.x0
+        )
+        if not group:
+            continue
+        if (
+            group[0].x0 - base.x1 > 0.25 * em
+            or max(map(_base, group)) - min(map(_base, group)) > 0.11 * em
+            or not any(math_text(c).isalnum() for c in group)
+            or any(
+                not -0.11 * em <= b.x0 - a.x1 <= 0.18 * em
+                for a, b in zip(group, group[1:])
+            )
+        ):
+            return False
+    return True
+
+
+def _single_variable_stroke(rule, base, run):
+    """Require a thin, width-matched bar above a single math-face glyph.
+
+    A subset font may have no Unicode mapping for the glyph. Its position
+    and advance still let us keep both pieces without guessing a symbol.
+    """
+    em = base.size
+    text = base.get_text()
+    if not (
+        em > 0
+        and re.search(r"CMMI|MTMI|Math|Italic|Oblique", str(base.fontname), re.I)
+        and (re.fullmatch(r"[A-Za-zα-ωΑ-Ω]|\(cid:\d+\)", text))
+        and abs(base.matrix[1]) + abs(base.matrix[2]) < 0.01
+        and 0 < rule.linewidth < 0.085 * em
+        and 0.33 * em <= rule.x1 - rule.x0 <= 1.15 * em
+        and abs(rule.x0 - base.x0) < 0.065 * em
+        and abs(rule.x1 - base.x1) < 0.095 * em
+        and 0.71 * em < rule.y0 - _base(base) < 1.02 * em
+    ):
+        return False
+    return not any(
+        c is not base
+        and c.get_text().strip()
+        and rule.x0 < (c.x0 + c.x1) / 2 < rule.x1
+        and -0.38 * em < _base(c) - _base(base) < 1.75 * em
+        for c in run
+    )
+
+
+def attach_bitmap_overlines(
+    stationary, formulas, lines, owners, texts, *, vector_ids=()
+):
+    """Associate a thin rule with its original math variable.
 
     A publisher can paint the rule before drawing the formula, while
     ordinary fraction bars occur between numerator and denominator.
-    Resolve only an isolated math glyph of matching width, center and
-    height. A bar with another glyph immediately above it stays put.
+    Require an isolated math glyph or one base with verified scripts,
+    with matching width and height. Keep fraction bars separate.
     """
-    if not any(getattr(rule, "_pdf2zh_bitmap_rule", False) for rule in stationary):
+    if not stationary or not (
+        vector_ids
+        or any(getattr(rule, "_pdf2zh_bitmap_rule", False) for rule in stationary)
+    ):
         return
     visible = [
         (i, c)
@@ -686,10 +1091,12 @@ def attach_bitmap_overlines(stationary, formulas, lines, owners, texts):
     ]
     moved = set()
     for rule in stationary:
+        bitmap = getattr(rule, "_pdf2zh_bitmap_rule", False)
         if (
-            not getattr(rule, "_pdf2zh_bitmap_rule", False)
+            (not bitmap and id(rule) not in vector_ids)
             or len(rule.pts) != 2
             or abs(rule.y0 - rule.y1) > 0.02
+            or not 0 < rule.x1 - rule.x0 <= 70
         ):
             continue
         w = rule.x1 - rule.x0
@@ -697,15 +1104,44 @@ def attach_bitmap_overlines(stationary, formulas, lines, owners, texts):
         hits = []
         for i, c in visible:
             em = c.size
+            if abs(rule.x0 - c.x0) > 0.6 * em:
+                continue
+            if not bitmap and _single_variable_stroke(rule, c, formulas[i]):
+                hits.append(i)
+                continue
             if (
                 not re.fullmatch(r"[A-Za-zα-ωΑ-Ω]", c.get_text())
-                or not re.search(
-                    r"CMMI|R?MTMI|Math|Italic|(?:^|[.])Ital", str(c.fontname), re.I
+                or (
+                    bitmap
+                    and not re.search(
+                        r"CMMI|R?MTMI|Math|Italic|(?:^|[.])Ital", str(c.fontname), re.I
+                    )
                 )
-                or not 0.28 * em <= w <= 1.23 * em
-                or not 0.6 * em <= rule.y0 - _base(c) <= 1.06 * em
-                or not 0.65 * (c.x1 - c.x0) <= w <= 1.27 * (c.x1 - c.x0)
-                or abs(center - (c.x0 + c.x1) / 2) > 0.19 * em
+                or not (
+                    (
+                        bitmap
+                        and 0.28 * em <= w <= 1.23 * em
+                        and 0.6 * em <= rule.y0 - _base(c) <= 1.06 * em
+                        and 0.65 * (c.x1 - c.x0) <= w <= 1.27 * (c.x1 - c.x0)
+                        and abs(center - (c.x0 + c.x1) / 2) <= 0.19 * em
+                    )
+                    or (
+                        _spans_scripted_operand(rule, c, formulas[i])
+                        and (
+                            bitmap
+                            or (
+                                c.get_text().isupper()
+                                and any(
+                                    r.x0 >= c.x1 - 0.14 * em
+                                    and r.x0 < rule.x1
+                                    and r.get_text().isalpha()
+                                    and _base(r) < _base(c) - 0.12 * em
+                                    for r in formulas[i]
+                                )
+                            )
+                        )
+                    )
+                )
             ):
                 continue
             if not any(

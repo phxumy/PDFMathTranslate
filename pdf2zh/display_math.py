@@ -19,6 +19,399 @@ class DisplayMathLayout:
     regions: list[tuple[float, float, float, float]] = field(default_factory=list)
 
 
+def inline_artwork_rows(blocks, page):
+    """Split a line of running text around compact filled vector diagrams.
+
+    Some mathematical notation consists entirely of outlines and has no
+    Unicode characters or image box. Look for two real prose fragments
+    separated by ink, not for a particular symbol or publisher. Neither
+    the paths nor their source coordinates are changed here.
+    """
+    if not callable(getattr(page, "get_cdrawings", None)):
+        return
+    pairs = []
+    for block in blocks:
+        lines = block.get("lines", ())
+        for left, right in zip(lines, lines[1:]):
+            if (
+                not left.get("bbox")
+                or not right.get("bbox")
+                or any(tuple(x.get("dir", (1, 0))) != (1, 0) for x in (left, right))
+            ):
+                continue
+            x, t, r, b = left["bbox"]
+            u, top, v, bottom = right["bbox"]
+            em = min(b - t, bottom - top)
+            if (
+                not 4 < em < 24
+                or abs((top + bottom) - (t + b)) > 0.55 * em
+                or not 0.78 * em < u - r < 11 * em
+                or r - x < 1.2 * em
+                or v - u < 1.2 * em
+            ):
+                continue
+            fragments = [
+                "".join(s.get("text", "") for s in m.get("spans", ()))
+                for m in (left, right)
+            ]
+            if all(re.search(r"[a-zA-Z]{3,}", text) for text in fragments):
+                pairs.append((r, u, (top + bottom + t + b) / 4, em, lines))
+    if not pairs:
+        return
+    drawings = page.get_cdrawings()
+    if not 2 <= len(drawings) <= 18000:
+        return
+    for left, right, center, em, lines in pairs:
+        paths = [
+            d
+            for d in drawings
+            if d.get("type") in {"f", "fs"}
+            and "rect" in d
+            and left - 0.19 * em <= d["rect"][0] < d["rect"][2] <= right + 0.19 * em
+            and center - 1.17 * em < d["rect"][1] < d["rect"][3] < center + 1.17 * em
+        ]
+        if (
+            len(paths) < 2
+            or min(d["rect"][0] for d in paths) > left + 0.38 * em
+            or max(d["rect"][2] for d in paths) < right - 0.38 * em
+            or max(d["rect"][3] - d["rect"][1] for d in paths) < 0.5 * em
+            or (
+                len(paths) < 5
+                and not any(
+                    d.get("fill") and max(d["fill"]) - min(d["fill"]) > 0.22
+                    for d in paths
+                )
+            )
+        ):
+            continue
+        row = [
+            line["bbox"]
+            for line in lines
+            if "bbox" in line
+            and abs((line["bbox"][1] + line["bbox"][3]) / 2 - center) < 0.36 * em
+        ]
+        for side in (
+            [box for box in row if box[2] <= left + 0.1 * em],
+            [box for box in row if box[0] >= right - 0.1 * em],
+        ):
+            if not side:
+                continue
+            a, t, r, b = map(list, zip(*side))
+            if max(r) - min(a) <= 34 * em:
+                yield "publisher_text", (min(a), min(t), max(r), max(b))
+
+
+def outlined_equation_rows(blocks, page):
+    """Reserve prose on either side of formulas painted entirely as paths.
+
+    A line of paths can appear to the text extractor as just a comma, a
+    sentence stop, or a conjunction. Use the ink to validate the gap, then
+    keep the neighboring text blocks out of the line of artwork.
+    """
+
+    def content(line):
+        return "".join(s.get("text", "") for s in line.get("spans", ())).strip()
+
+    rows = [
+        line
+        for b in blocks
+        for line in b.get("lines", ())
+        if line.get("bbox")
+        and tuple(line.get("dir", (1, 0))) == (1, 0)
+        and line.get("spans")
+    ]
+    fragments = [
+        line
+        for line in rows
+        if re.fullmatch(r"[.,;:]|[,;]\s+[a-z]{2,6}\s+[a-z]{3,16}", content(line))
+    ]
+    if not fragments or not callable(getattr(page, "get_cdrawings", None)):
+        return
+    paths = [
+        (x, y, r, b)
+        for path in page.get_cdrawings()
+        if path.get("type") in {"f", "fs"} and "rect" in path
+        for x, y, r, b in [path["rect"]]
+        if 0.1 < r - x < 25 and 0.1 < b - y < 25
+    ]
+    if not 6 <= len(paths) <= 12000:
+        return
+    hits = []
+    for line in fragments:
+        x, y, r, b = line["bbox"]
+        em = b - y
+        if not 4 <= em <= 19:
+            continue
+        group = [
+            (l, t, u, d)
+            for l, t, u, d in paths
+            if x - 25 * em < l < u <= x + 0.18 * em
+            and y - 0.14 * em < (t + d) / 2 < b + 0.32 * em
+        ]
+        if len(group) < 6 or x - max(u for l, t, u, d in group) > 0.5 * em:
+            continue
+        # Trace the connected band from the end of the equation. A
+        # remote figure on the same baseline is not part of this island.
+        left = x
+        count = 0
+        for l, t, u, d in sorted(group, reverse=True):
+            if u < left - 0.87 * em:
+                break
+            left = min(l, left)
+            count += 1
+        if count < 6 or x - left < 3 * em:
+            continue
+        if any(
+            abs(other["bbox"][1] - y) < 0.32 * em
+            and other["bbox"][0] < x - 0.5 * em
+            and other["bbox"][2] > left + 0.5 * em
+            and re.search("[A-Za-z]{3}", content(other))
+            for other in rows
+        ):
+            continue
+        hits.append((line, left, em))
+    emitted = set()
+    for line, left, em in hits:
+        x, y, r, b = line["bbox"]
+        for part in rows:
+            a, t, u, d = part["bbox"]
+            if (
+                id(part) in emitted
+                or abs(t - y) > 0.32 * em
+                or u < left - 27 * em
+                or a > r + 19 * em
+            ):
+                continue
+            label = content(part)
+            if part is line and len(label) > 2:
+                yield "publisher_text", part["bbox"]
+            elif re.fullmatch(r"[.,;:]|and|or", label) and (
+                part is line
+                or any(
+                    abs(y - other["bbox"][1]) < 0.32 * em
+                    and a > other["bbox"][2]
+                    and a - other["bbox"][2] < 10 * em
+                    for other, _, _ in hits
+                )
+            ):
+                yield "source_matrix", part["bbox"]
+            elif (
+                0 < left - u + 0.13 * em < 1.4 * em
+                and re.search(r"[a-zA-Z]{4}", label)
+                and any(c in label for c in "⟩〉=∈")
+            ):
+                yield "publisher_text", part["bbox"]
+            else:
+                continue
+            emitted.add(id(part))
+        for block in blocks:
+            if not block.get("bbox") or id(block) in emitted:
+                continue
+            a, t, u, d = block["bbox"]
+            members = block.get("lines", ())
+            if (
+                not (0.05 * em < y - d < 1.45 * em or 0.05 * em < t - b < 1.55 * em)
+                or u - a < 10 * em
+                or left < a - em
+                or left > u + em
+                or not 1 <= len(members) <= 12
+                or any(tuple(m.get("dir", (1, 0))) != (1, 0) for m in members)
+                or any(
+                    id(m) in emitted or any(m is hit for hit, _, _ in hits)
+                    for m in members
+                )
+                or len(re.findall(r"[a-z]{3,}", " ".join(map(content, members)))) < 6
+            ):
+                continue
+            yield "publisher_text", block["bbox"]
+            emitted.add(id(block))
+
+
+def dense_series_rows(blocks, width, height):
+    """Protect aligned long coefficient expansions on either side of a gutter.
+
+    A two-column page can contain dozens of fractions with 20-digit
+    numerators. Do not reflow those as prose or as a table. Retain whole
+    source bands between the independently anchored explanatory lines.
+    """
+    if width <= 0 or height <= 0:
+        return
+    for left, right in ((0, width / 2), (width / 2, width)):
+        rows = []
+        for block in blocks:
+            for line in block.get("lines", ()):
+                if "bbox" not in line or tuple(line.get("dir", (1, 0))) != (1, 0):
+                    continue
+                x, y, r, b = line["bbox"]
+                if (
+                    left <= x < r <= right
+                    and y >= 0.075 * height
+                    and b < 0.945 * height
+                ):
+                    text = "".join(
+                        s.get("text", "") for s in line.get("spans", ())
+                    ).strip()
+                    if text:
+                        rows.append((x, y, r, b, text))
+        nums = [v for v in rows if re.search(r"\+\s*\d{8,}", v[-1])]
+        if (
+            len(nums) < 10
+            or max(n[1] for n in nums) - min(n[1] for n in nums) < 0.38 * height
+        ):
+            continue
+        repeated = max(sum(abs(u[0] - v[0]) < 2 for u in nums) for v in nums[:12])
+        if repeated < 8:
+            continue
+        labels = [v for v in rows if re.search(r"[A-Za-z]{3}", v[-1])]
+        notes = [v for v in labels if v[-1].endswith(":") and len(v[-1].split()) >= 2]
+        if not notes or any(
+            l not in notes and l[1] < max(r[3] for r in nums) for l in labels
+        ):
+            continue
+        start = 0.075 * height
+        for x, y, r, b, text in sorted(labels, key=lambda row: row[1]):
+            if y > start + 5 and any(start <= row[1] < y for row in rows):
+                yield "source_matrix", (left, start, right, y - 1.5)
+            if not text.endswith(":"):
+                break
+            yield "publisher_text", (x, y, r, b)
+            start = b + 1.5
+        else:
+            if start < 0.945 * height - 5:
+                yield "source_matrix", (left, start, right, 0.945 * height)
+
+
+def _assembled_matrix_regions(rows, blocks):
+    """Recognize columns of repeated delimiter parts within a single span.
+
+    A tall parenthesis can be split into several text calls, potentially
+    differently on each side. Match complete columns by their physical
+    extents and their counts of repeaters, then check the enclosed entries.
+    """
+    columns = {}
+    for line in rows:
+        for span in line["spans"]:
+            s = span.get("text", "").strip()
+            if not (
+                re.fullmatch(r"[⎛⎜⎝⎞⎟⎠]+", s)
+                and "bbox" in span
+                and span.get("size", 0) > 0
+            ):
+                continue
+            x, y, right, base = span["bbox"]
+            if 0 < right - x <= 1.4 * span["size"] and y < base:
+                columns.setdefault(round(x, 1), []).append((y, base, s, span["size"]))
+    if len(columns) < 2:
+        return
+    sides = []
+    for x, parts in columns.items():
+        current = []
+        for top, bottom, s, size in sorted(parts):
+            if s[0] in "⎛⎞":
+                current = []
+                start, em = top, size
+            elif (
+                not current
+                or abs(size - em) > 0.1 * em
+                or top > current[-1][0] + 0.5 * em
+            ):
+                current = []
+                continue
+            current.append((bottom, s))
+            if s[-1] not in "⎝⎠":
+                continue
+            sequence = "".join(piece for _, piece in current)
+            if (
+                re.fullmatch(r"⎛⎜{6,}⎝|⎞⎟{6,}⎠", sequence)
+                and any(len(piece) > 1 for _, piece in current)
+                and bottom - start > 7 * em
+            ):
+                sides.append((x, start, bottom, sequence, em))
+            current = []
+    for x, top, bottom, seq, em in sides:
+        if seq[0] != "⎛":
+            continue
+        pairs = [
+            r
+            for r, y0, y1, closing, h in sides
+            if closing[0] == "⎞"
+            and len(closing) == len(seq)
+            and r - x > 5 * em
+            and abs(h - em) < 0.1 * em
+            and max(abs(top - y0), abs(bottom - y1)) < 0.22 * em
+        ]
+        if len(pairs) != 1:
+            continue
+        right = pairs[0]
+        entries = [
+            line
+            for line in rows
+            if x < line["bbox"][0] < right and top <= line["bbox"][1] <= bottom
+        ]
+        zeros = [
+            line["bbox"]
+            for line in entries
+            if "".join(s.get("text", "") for s in line["spans"]).strip() == "0"
+        ]
+        if (
+            len(zeros) < 6
+            or len({round(box[1] / em) for box in zeros}) < 3
+            or len({round(box[0] / em) for box in zeros}) < 2
+            or any(
+                re.search("[A-Za-z]{4,}", span.get("text", ""))
+                and span.get("size", em) >= 0.85 * em
+                for line in entries
+                for span in line["spans"]
+            )
+        ):
+            continue
+        # The tall delimiter's font box can overlap the preceding row.
+        # The first piece is painted at its origin, below the box top.
+        # Clip the protection to leave a complete prose baseline free.
+        preceding = [
+            line["bbox"][3]
+            for line in rows
+            if line["bbox"][0] < right
+            and line["bbox"][2] > x
+            and line["bbox"][1] < top
+            and top - 0.1 * em <= line["bbox"][3] < top + 0.45 * em
+            and len(
+                re.findall(
+                    r"[a-zA-Z]{3,}", "".join(s.get("text", "") for s in line["spans"])
+                )
+            )
+            >= 3
+        ]
+        body_top = max(preceding) + 0.26 * em if preceding else top
+        yield "source_matrix", (x - 0.2 * em, body_top, right + em, bottom)
+        # A nearby symbol with a reduced subscript can otherwise be sent
+        # for translation as an independent table heading. Constrain this
+        # second box to the operator rather than the whole column.
+        for block in blocks:
+            if "bbox" not in block:
+                continue
+            left, y0, r, y1 = block["bbox"]
+            if not (
+                x - 11 * em < left < r <= x + 0.15 * em
+                and x - r < 2.3 * em
+                and y1 - y0 < 4 * em
+                and abs((y1 + y0 - top - bottom) / 2) < 1.4 * em
+            ):
+                continue
+            spans = [
+                s for line in block.get("lines", ()) for s in line.get("spans", ())
+            ]
+            if not any(s.get("text", "").strip() == "=" for s in spans):
+                continue
+            if any(
+                s.get("size", em) >= 0.85 * em
+                and re.search("[A-Za-z]{2,}", s.get("text", ""))
+                for s in spans
+            ):
+                continue
+            yield "source_matrix", (left - 0.2 * em, y0, x, y1)
+
+
 def matrix_display_rows(blocks):
     """Separate a large TeX matrix and its explanatory lines in page space.
 
@@ -32,6 +425,7 @@ def matrix_display_rows(blocks):
         for line in block.get("lines", ())
         if line.get("dir", (1, 0)) == (1, 0) and line.get("spans") and "bbox" in line
     ]
+    yield from _assembled_matrix_regions(rows, blocks)
     delimiters = {"\uf8eb\uf8ec\uf8ed": "\uf8f6\uf8f7\uf8f8", "⎛⎜⎝": "⎞⎟⎠"}
     pieces = "".join(delimiters) + "".join(delimiters.values())
     columns = {}
@@ -193,9 +587,34 @@ def _is_label(word):
     )
 
 
-def _is_script_word(word, words):
+def _is_script_word(word, words, chars=()):
     """A reduced subscript or superscript beside a variable labels that variable."""
     first = word[0]
+    # A comma-separated subscript such as C_(n,high) is one mathematical
+    # identifier. The final word does not touch the main variable directly.
+    # Check the intervening subscript and punctuation on the same baseline.
+    prefixes = [
+        ch
+        for ch in chars
+        if _text(ch) == ","
+        and abs(ch.x1 - first.x0) < 0.12 * first.size
+        and abs(ch.matrix[5] - first.matrix[5]) < 0.08 * first.size
+        and abs(ch.size - first.size) < 0.1 * first.size
+    ]
+    if len(prefixes) == 1:
+        stems = [
+            part
+            for part in words
+            if len(part) <= 3
+            and abs(part[-1].x1 - prefixes[0].x0) < 0.12 * first.size
+            and all(
+                abs(c.size - first.size) < 0.1 * first.size
+                and abs(c.matrix[5] - first.matrix[5]) < 0.08 * first.size
+                for c in part
+            )
+        ]
+        if len(stems) == 1 and _is_script_word(stems[0], words):
+            return True
     for base in words:
         if len(base) != 1 or not _text(base[0]).isalpha():
             continue
@@ -232,7 +651,9 @@ def _on_fraction_row(word, fraction_rules):
 def _annotation_groups(chars, fraction_rules):
     words = _words(chars)
     labels = [
-        word for word in words if _is_label(word) and not _is_script_word(word, words)
+        word
+        for word in words
+        if _is_label(word) and not _is_script_word(word, words, chars)
     ]
     # A long word inside a fraction can be one mathematical identifier
     # ("proteinconc"), even when drawn in an ordinary italic text font. Release
@@ -252,6 +673,42 @@ def _annotation_groups(chars, fraction_rules):
             for other in labels
         )
     ]
+    # The leading sentence can share a detection with a display. Retain
+    # short function words between two labels, or before the first one,
+    # without releasing variables or crossing a relation or a script.
+    label_ids = {id(w) for w in labels}
+
+    def adjacent(left, right):
+        a, b = left[-1], right[0]
+        em = min(a.size, b.size)
+        return (
+            a.fontname == b.fontname
+            and abs(a.size - b.size) < 0.08 * em
+            and abs(a.matrix[5] - b.matrix[5]) < 0.12 * em
+            and 0.10 * em <= b.x0 - a.x1 <= 0.86 * em
+            and not any(
+                _text(c)
+                and a.x1 < (c.x0 + c.x1) / 2 < b.x0
+                and abs(c.matrix[5] - a.matrix[5]) < 0.6 * em
+                for c in chars
+            )
+        )
+
+    for i, word in enumerate(words[:-1]):
+        token = _word_text(word)
+        if (
+            token not in {"To", "We", "The", "the", "we", "an", "is"}
+            or id(words[i + 1]) not in label_ids
+            or not adjacent(word, words[i + 1])
+            or _on_fraction_row(word, fraction_rules)
+            or _is_script_word(word, words, chars)
+        ):
+            continue
+        if token[0].isupper() or (
+            i and id(words[i - 1]) in label_ids and adjacent(words[i - 1], word)
+        ):
+            labels.append(word)
+
     # Keep short connecting prose ("No", "of", "in") with an adjacent label.
     for word in words:
         text = _word_text(word)
@@ -295,10 +752,19 @@ def _annotation_groups(chars, fraction_rules):
             labels.append(word)
             break
     groups = []
-    for word in sorted(labels, key=lambda w: (-w[0].y0, w[0].x0)):
+    label_ids = {id(w) for w in labels}
+    for word in words:
+        if id(word) not in label_ids:
+            continue
         if groups and (
             abs(word[0].y0 - groups[-1][0].y0) <= 0.2 * word[0].size
             and -0.1 <= word[0].x0 - groups[-1][-1].x1 <= word[0].size
+            and not any(
+                _text(c)
+                and groups[-1][-1].x1 < (c.x0 + c.x1) / 2 < word[0].x0
+                and abs(c.y0 - word[0].y0) <= 0.2 * word[0].size
+                for c in chars
+            )
         ):
             groups[-1].extend(word)
         else:
@@ -384,7 +850,7 @@ def detect_display_math(chars, lines=(), filled_rules=(), *, detections=()):
         labels = [
             word
             for word in words
-            if _is_label(word) and not _is_script_word(word, words)
+            if _is_label(word) and not _is_script_word(word, words, group)
         ]
         # Ordinary running text beside an inline fraction is not a display.
         # Explanatory labels may occupy either fraction row or the left side

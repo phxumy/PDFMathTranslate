@@ -43,6 +43,224 @@ _MATH_FUNCTION = re.compile(
     r"(?<![A-Za-z])(Tr|exp|ln|log|sin|cos|tan)\s*(?=[(\[{（［])"
 )
 
+_INTERRUPTED_MATH = re.compile(
+    r"[=≈≃≡≤≥≲≳](?:为|等于|约为|是)(?=[+\-−.]?\d)"
+    r"|[=≈∼≃≡≤≥≲≳]\d+(?:\.\d+)?(?:为|是)(?=[fpnμµumckMGT]?(?:Hz|m|s|V|W|A|K|Pa|eV)(?![A-Za-z]))"
+    r"|[∈∊][\[(［（][+−-]?\d+(?:\.\d+)?[\u3400-\u9fff]{2,}"
+)
+
+
+def _interrupted_math(source, target):
+    """Report new prose inside a printed relation, unit or numeric interval."""
+
+    def instances(text):
+        return Counter(_INTERRUPTED_MATH.findall("".join(text.split())))
+
+    return sum((instances(target) - instances(source)).values())
+
+
+def _covered_graphics(source, target):
+    """Flag new text across persistent compact artwork, including vector logos.
+
+    A previously empty area must contain multiple translated glyph centers.
+    Text already on a colored background is not evidence of an obstruction.
+    """
+
+    def graphics(page):
+        return {
+            tuple(round(x, 1) for x in bounds)
+            for kind, bounds in page.get_bboxlog()
+            if kind in {"fill-path", "fill-image"}
+            and 12 <= bounds[2] - bounds[0] <= 120
+            and 7 <= bounds[3] - bounds[1] <= 48
+        }
+
+    original = graphics(source)
+    if not original:
+        return 0
+    common = original & graphics(target)
+    if not common:
+        return 0
+
+    def centers(page, translated=False):
+        cells = defaultdict(list)
+        for run in page.get_texttrace():
+            if run["type"] == 3:
+                continue
+            for code, _, _, (x0, y0, x1, y1) in run["chars"]:
+                if code <= 32 or (translated and not 0x3400 <= code <= 0x9FFF):
+                    continue
+                x, y = (x0 + x1) / 2, (y0 + y1) / 2
+                cells[int(y // 16)].append((x, y))
+        return cells
+
+    def inside(cells, left, top, right, bottom):
+        return {
+            (x, y)
+            for band in range(int(top // 16), int(bottom // 16) + 1)
+            for x, y in cells.get(band, ())
+            if left < x < right and top < y < bottom
+        }
+
+    before, after = centers(source), centers(target, True)
+    hits = set()
+    for box in common:
+        overlap = inside(after, *box)
+        if len(overlap) >= 2 and not inside(before, *box):
+            hits.update(overlap)
+    return len(hits)
+
+
+def _detached_slashes(source, target):
+    """Detect a vector division sign left in place when its operands moved.
+
+    Independent of text extraction order and of the translation engine's
+    formula tags. Only flag a stationary four-sided slash with two close
+    source operands that no longer has either operand beside it.
+    """
+
+    def candidates(page):
+        return {
+            tuple(round(n, 1) for n in rect)
+            for kind, rect in page.get_bboxlog()
+            if kind == "fill-path"
+            and 4 < rect[3] - rect[1] < 22
+            and 0.2 < (rect[2] - rect[0]) / (rect[3] - rect[1]) < 0.8
+        }
+
+    boxes = candidates(source)
+    if not boxes:
+        return 0
+    stationary = boxes & candidates(target)
+    if not stationary:
+        return 0
+    strokes = set()
+    for draw in source.get_drawings():
+        rect = tuple(round(v, 1) for v in draw["rect"])
+        if rect not in stationary or draw["type"] != "f":
+            continue
+        path = draw["items"]
+        if len(path) not in (3, 4) or any(item[0] != "l" for item in path):
+            continue
+        points = {(round(p.x, 1), round(p.y, 1)) for item in path for p in item[1:]}
+        x0, y0, x1, y1 = rect
+        ends = [sorted(x for x, v in points if v == y) for y in (y0, y1)]
+        if (
+            len(points) == 4
+            and all(
+                len(edge) == 2 and edge[1] - edge[0] < 0.19 * (y1 - y0) for edge in ends
+            )
+            and ends[0][0] > ends[1][1]
+        ):
+            strokes.add(rect)
+    if not strokes:
+        return 0
+
+    def operands(page):
+        rows = defaultdict(list)
+        for run in page.get_texttrace():
+            if run["type"] == 3:
+                continue
+            for code, _, (_, base), (left, _, right, _) in run["chars"]:
+                if 0 < code < 128 and (chr(code).isalnum() or chr(code) in "()"):
+                    rows[int(base // 12)].append((code, base, left, right))
+        return rows
+
+    def adjacent(rows, rect):
+        x0, y0, x1, y1 = rect
+        tolerance = (y1 - y0) * 0.21
+        return {
+            (side, code)
+            for k in range(int(y0 // 12), int((y1 + tolerance) // 12) + 1)
+            for code, base, left, right in rows.get(k, ())
+            if y0 + tolerance < base < y1 + tolerance
+            for side, gap in ((0, x0 - right), (1, left - x1))
+            if abs(gap) < tolerance
+        }
+
+    before, after = operands(source), operands(target)
+    hits = 0
+    for rect in strokes:
+        pair = adjacent(before, rect)
+        if {side for side, _ in pair} == {0, 1} and not (pair & adjacent(after, rect)):
+            hits += 1
+    return hits
+
+
+_RESTORE_MATRIX = re.compile(
+    rb"(?<!\S)Q\s+((?:[-+.\dEe]+\s+){6})cm\s+(?=BT\b|q\b|Q\b|$)"
+)
+
+
+def _malformed_transforms(page, checked):
+    """Inspect generated page and form matrices even when a viewer recovers."""
+    errors = 0
+    for ref in [*page.get_contents(), *(row[0] for row in page.get_xobjects())]:
+        if not ref or ref in checked:
+            continue
+        checked.add(ref)
+        stream = page.parent.xref_stream(ref) or b""
+        errors += sum(
+            bool(re.search(rb"[eE][+-]?\d", match[1]))
+            for match in _RESTORE_MATRIX.finditer(stream)
+        )
+    return errors
+
+
+def _painted_radicands(page):
+    """Read the glyphs under a four-path radical in the *rendered* page.
+
+    Counting paths or comparing text alone misses a root left behind after
+    reflow. Check the joints of the tip, descending leg, rise and roof using
+    the PDF paint log. This is independent of segmentation and of text order.
+    """
+    paints = page.get_bboxlog()
+    roofs = []
+    for i, (kind, box) in enumerate(paints):
+        if i < 3 or kind != "fill-path" or not 0.035 < box[3] - box[1] < 2:
+            continue
+        if any(paints[j][0] != "fill-path" for j in range(i - 3, i)):
+            continue
+        tip, leg, rise = (paints[j][1] for j in range(i - 3, i))
+        em = rise[3] - rise[1]
+        if (
+            2.1 < em < 24
+            and 0.14 < (rise[2] - rise[0]) / em < 0.52
+            and 0.01 < (box[3] - box[1]) / em < 0.12
+            and 0.25 < (box[2] - box[0]) / em < 7.5
+            and abs(box[1] - rise[1]) < 0.035 * em
+            and -0.01 < (rise[2] - box[0]) / em < 0.14
+            and abs(leg[3] - rise[3]) < 0.035 * em
+            and -0.01 < (leg[2] - rise[0]) / em < 0.14
+            and 0.18 < (leg[3] - leg[1]) / em < 0.65
+            and abs(tip[1] - leg[1]) < 0.035 * em
+            and abs(tip[2] - leg[0]) < 0.07 * em
+            and 0.03 < (tip[3] - tip[1]) / em < 0.33
+            and 0.04 < (tip[2] - tip[0]) / em < 0.35
+        ):
+            roofs.append((box[0], box[1], box[2], em))
+    result = Counter()
+    if not roofs:
+        return result
+    rows = defaultdict(list)
+    for run in page.get_texttrace():
+        if run["type"] == 3 or tuple(run["dir"]) != (1, 0):
+            continue
+        for code, _, (_, y), (x0, _, x1, _) in run["chars"]:
+            if 0 < code < 0x110000 and not chr(code).isspace():
+                rows[int(y // 12)].append(((x0 + x1) / 2, y, chr(code)))
+    for left, top, right, em in roofs:
+        covered = sorted(
+            (x, y, ch)
+            for k in range(int(top // 12), int((top + 1.3 * em) // 12) + 1)
+            for x, y, ch in rows.get(k, ())
+            if left < x < right and 0.18 * em < y - top < 1.28 * em
+        )
+        label = "".join(ch for _, _, ch in covered)
+        if label and "\ufffd" not in label:
+            result[unicodedata.normalize("NFKC", label)] += 1
+    return result
+
 
 def _missing_math_functions(source, target):
     """Report missing named operators, independent of paragraph reordering."""
@@ -97,14 +315,33 @@ def _moved_decimals(source, target, box, tolerance):
     return len(expected), missing, len(actual) - len(expected) + missing
 
 
-def _page_image(page, *, clip=None):
+def _page_image(page, *, clip=None, scale=1):
     # A right-hand page may start at a non-integral PDF coordinate. Render
     # both halves in their own coordinate system before comparing pixels.
-    matrix = pymupdf.Matrix(1, 1)
+    matrix = pymupdf.Matrix(scale, scale)
     if clip is not None:
         matrix.pretranslate(-clip.x0, -clip.y0)
     pix = page.get_pixmap(matrix=matrix, clip=clip, alpha=False)
     return (pix.width, pix.height, hashlib.sha256(pix.samples_mv).hexdigest())
+
+
+def _identical_uncached_renders(first, second):
+    """Check identical streams without color or tiling state from another page.
+
+    MuPDF can reuse a pattern that was painted on the preceding original
+    page. Do not use a pixel tolerance. Require exact hashes at two scales
+    after independently clearing the local render cache for each image.
+    """
+    if first.read_contents() != second.read_contents():
+        return False
+    for scale in (1, 2):
+        pymupdf.TOOLS.store_shrink(100)
+        a = _page_image(first, scale=scale)
+        pymupdf.TOOLS.store_shrink(100)
+        b = _page_image(second, scale=scale)
+        if a != b:
+            return False
+    return True
 
 
 def _text(page, clip=None):
@@ -115,17 +352,20 @@ def _uri_count(page):
     return Counter(link["uri"] for link in page.get_links() if link.get("uri"))
 
 
+def _link_index(link):
+    """Explicit /FitR destinations can have one-based string page numbers."""
+    index = link.get("page", -1)
+    if isinstance(index, str):
+        return int(index) - 1 if index.isdecimal() else -1
+    return index if isinstance(index, int) else -1
+
+
 def _link_shapes(page, expected_side=None):
     """Compare hit areas, URI actions, and the language of internal targets."""
     links = Counter()
     named = None
     for link in page.get_links():
-        index = link.get("page", -1)
-        # Explicit /FitR destinations may be reported as one-based strings.
-        if isinstance(index, str):
-            index = int(index) - 1 if index.isdecimal() else -1
-        if not isinstance(index, int):
-            index = -1
+        index = _link_index(link)
         name = link.get("nameddest")
         if index < 0 and name and link.get("kind") == pymupdf.LINK_NAMED:
             if named is None:
@@ -145,7 +385,16 @@ def _link_shapes(page, expected_side=None):
         if expected_side is not None and index >= 0:
             index = 2 * index + expected_side
         box = tuple(round(x, 2) for x in link["from"])
-        links[(link.get("uri"), index, box, name if index < 0 else None)] += 1
+        action = link.get("uri")
+        if action is None and link.get("file"):
+            # Relative URI actions may be exposed as Launch by MuPDF.
+            # Keep the actual destination in the check in either case.
+            xref = link.get("xref")
+            if xref and page.parent.xref_get_key(xref, "A/S") == ("name", "/URI"):
+                action = page.parent.xref_get_key(xref, "A/URI")[1]
+            else:
+                action = ("file", link["file"])
+        links[(action, index, box, name if index < 0 else None)] += 1
     return links
 
 
@@ -353,10 +602,16 @@ def check_case(case, folder):
     result = {
         "id": case["id"],
         "sha256": digests,
+        "preserved": case.get("preserved"),
         "failures": failed,
         "review": review,
         "pages": [],
     }
+    if case.get("preserved"):
+        pages = Counter(item[0] for item in case["preserved"])
+        review.extend(
+            [page, "original text preserved", total] for page, total in pages.items()
+        )
     if case["mode"] not in ("fast", "precise"):
         raise ValueError("Unsupported engine")
     source_text, translated_text, target_lines = [], [], []
@@ -380,9 +635,15 @@ def check_case(case, folder):
             for rule in case.get(key, ()):
                 if not 1 <= rule["page"] <= count or pymupdf.Rect(rule["box"]).is_empty:
                     raise ValueError(f"Invalid {key} page or box")
+        checked_matrices = set()
         for index in range(count):
             number = index + 1
             src, dst = original[index], mono[index]
+            malformed = _malformed_transforms(dst, checked_matrices)
+            if malformed:
+                failed.append(
+                    [number, "non-PDF exponent in transformation matrix", malformed]
+                )
             a, b = _text(src), _text(dst)
             source_text.append(_compact(a))
             translated_text.append(_compact(b))
@@ -409,6 +670,7 @@ def check_case(case, folder):
             else:
                 pair = ((dual[index * 2], None), (dual[index * 2 + 1], None))
             text_match, pixel_match = [], []
+            verified_uncached = []
             for side, ((page, clip), single, text) in enumerate(
                 zip(pair, (src, dst), (a, b))
             ):
@@ -422,6 +684,14 @@ def check_case(case, folder):
                 equivalent = _compact(_text(page, clip)) == _compact(text)
                 text_match.append(equivalent)
                 same_image = _page_image(page, clip=clip) == _page_image(single)
+                if (
+                    not same_image
+                    and equivalent
+                    and clip is None
+                    and _identical_uncached_renders(page, single)
+                ):
+                    same_image = True
+                    verified_uncached.append(side)
                 pixel_match.append(same_image)
                 if not equivalent:
                     # Some source PDFs have unreadable character maps. A
@@ -450,6 +720,9 @@ def check_case(case, folder):
                 )
             english_runs = len(_ENGLISH_RUN.findall(b))
             if str(case.get("target", "zh")).lower().startswith("zh"):
+                interrupted = _interrupted_math(a, b)
+                if interrupted:
+                    review.append([number, "check prose inside math", interrupted])
                 unexpected = _unexpected_prose_count(a, b)
                 if unexpected >= 18:
                     failed.append(
@@ -477,10 +750,10 @@ def check_case(case, folder):
 
                 def local_links(page):
                     return Counter(
-                        l["page"]
+                        index
                         for l in page.get_links()
                         if l.get("kind") in (pymupdf.LINK_GOTO, pymupdf.LINK_NAMED)
-                        and l.get("page", -1) >= 0
+                        and (index := _link_index(l)) >= 0
                     )
 
                 if local_links(src) - local_links(dst):
@@ -492,12 +765,30 @@ def check_case(case, folder):
                 "text_match": text_match,
                 "pixel_match": pixel_match,
             }
+            if verified_uncached:
+                detail["matched_without_cache_at_72_and_144_dpi"] = verified_uncached
             _check_positions(case, src, dst, detail, failed)
             if case.get("check_overlaps"):
                 hits = _prose_collisions(dst)
                 detail["overlap_count"] = hits
                 if hits:
                     failed.append([number, "overlapping prose glyphs", hits])
+                covered = _covered_graphics(src, dst)
+                detail["covered_artwork_glyphs"] = covered
+                if covered:
+                    review.append([number, "check text across artwork", covered])
+                slashes = _detached_slashes(src, dst)
+                detail["detached_slashes"] = slashes
+                if slashes:
+                    review.append([number, "check stationary division marks", slashes])
+                roots = _painted_radicands(src)
+                if roots:
+                    lost = roots - _painted_radicands(dst)
+                    detail["painted_radicals"] = sum(roots.values())
+                    if lost:
+                        failed.append(
+                            [number, "changed content under a radical", dict(lost)]
+                        )
             for table in case.get("tables", []):
                 if table["page"] != number:
                     continue

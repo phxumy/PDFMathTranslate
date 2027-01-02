@@ -474,12 +474,18 @@ def is_protected_literal_only(text: str) -> bool:
     return literal is not None and literal.end == len(stripped)
 
 
+_GROUPED_DIGITS = re.compile(r"[0-9]{1,3}(?:,[0-9]{3})+(?![0-9])")
+
+
 def _scan_latin_word(text: str, start: int) -> int:
     url_end = _scan_url(text, start)
     if url_end is not None:
         return url_end
 
-    cursor = start + 1
+    # Keep numeric thousands separators inside the number. A comma
+    # between words or non-triplet list entries remains punctuation.
+    number = _GROUPED_DIGITS.match(text, start)
+    cursor = number.end() if number else start + 1
     while cursor < len(text):
         character = text[cursor]
         if _is_latin_or_digit(character):

@@ -141,7 +141,22 @@ def test_repairs_only_a_flagged_page_and_preserves_bilingual_order():
         assert not pages_to_repair(source, old[0], [1])
         with pytest.raises(ValueError, match="重排后"):
             finish_precise_outputs(source, old, {}, old[0], issues)
-        new = finish_precise_outputs(source, old, {}, replacement.tobytes(), issues)
+        from pdf2zh.precise_output import FastRepair
+
+        notices = []
+        repair = FastRepair(
+            replacement.tobytes(),
+            ((1, 4, "formula_mismatch"), (2, 2, "layout_collision")),
+        )
+        new = finish_precise_outputs(
+            source,
+            old,
+            {},
+            repair,
+            issues,
+            on_preserve=lambda *notice: notices.append(notice),
+        )
+        assert notices == [(1, 4, "formula_mismatch")]
         with pymupdf.open(stream=new[0]) as doc, pymupdf.open(stream=new[1]) as pair:
             assert "修复后的文字" in doc[0].get_text()
             assert "Next" in doc[1].get_text()

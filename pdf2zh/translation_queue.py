@@ -28,7 +28,7 @@ def queue_signature(files, settings):
 
 
 def queue_summary(names, statuses, durations=None):
-    completed = sum(status == "已完成" for status in statuses)
+    completed = sum(status.startswith("已完成") for status in statuses)
     rows = [
         f"**PDF 队列** · 已完成 {completed}/{len(names)} 个文件",
         "",

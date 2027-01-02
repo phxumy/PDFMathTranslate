@@ -19,6 +19,10 @@ INSTALL AND START
    Save needed translations before confirming local-file or standard-cache cleanup.
    Cleanup is disabled during translation/update. Legacy history is not imported;
    BabelDOC's own cache is outside this standard-cache manager.
+7. If a completed file is marked for review, open its translation log.
+   Compare the flagged passages with the bilingual PDF. Fast can preserve
+   source text when protected numbers, glyphs or page layout are at risk.
+   Precise may report a request number when page coordinates are unavailable.
 
 UPDATES
 Use Check for updates in the application, then explicitly click Download and

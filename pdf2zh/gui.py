@@ -27,8 +27,8 @@ from pdf2zh.high_level import translate
 from pdf2zh.doclayout import ModelInstance
 from pdf2zh.config import ConfigManager
 from pdf2zh.translation_queue import queue_files, queue_signature, queue_summary
-from pdf2zh.translation_history import HistoryStore, TaskRecorder, current_task, now
-from pdf2zh.cache import cache_information, clear_translation_cache
+from pdf2zh.translation_history import TaskRecorder, current_task, now
+from pdf2zh.cache import cache_information
 from pdf2zh import history_ui, openai_access
 from pdf2zh.openai_keys import KEY_REF
 from pdf2zh.codex_models import get_codex_models, model_choices, effort_choices
@@ -931,6 +931,23 @@ def translate_file_stream(
             elif kind == "result":
                 finished = True
                 result = list(value)
+                preserved = getattr(last_progress, "preserved", ())
+                review_pages = sorted({p for p, _, _ in preserved if p is not None})
+                state["last_review_pages"] = review_pages or (
+                    [None] if preserved else []
+                )
+                note = ""
+                if preserved:
+                    from pdf2zh.translation_history import preserved_count
+
+                    pages_text = "、".join(map(str, review_pages[:12]))
+                    extra = "等" if len(review_pages) > 12 else ""
+                    position = (
+                        f"第 {pages_text} {extra}页"
+                        if all(p is not None for p, _, _ in preserved)
+                        else "本文"
+                    )
+                    note = f" · {position}有 {preserved_count(preserved)}保留原文，请在翻译日志中复核"
                 result[1] = (
                     gr.update(value=result[1], visible=True)
                     if use_babeldoc or precise
@@ -939,7 +956,7 @@ def translate_file_stream(
                 yield (
                     *result,
                     gr.update(value=_preview_payload(pages), visible=True),
-                    f"**翻译完成** · 共用时 {_duration(time.monotonic() - started)} · 可查看或下载完整 PDF",
+                    f"**翻译完成** · 共用时 {_duration(time.monotonic() - started)} · 可查看或下载完整 PDF{note}",
                     state,
                 )
                 break
@@ -1109,7 +1126,16 @@ def translate_queue_stream(
         )
         for i in range(len(files))
     ]
-    statuses = ["已完成" if record else "待翻译" for record in records]
+    saved_reviews = state.get("queue_review_pages") or []
+    reviews = [
+        saved_reviews[i] if record and i < len(saved_reviews) else []
+        for i, record in enumerate(records)
+    ]
+    state["queue_review_pages"] = reviews
+    statuses = [
+        "已完成（需复核）" if reviews[i] else "已完成" if record else "待翻译"
+        for i, record in enumerate(records)
+    ]
     saved_durations = state.get("queue_durations") or []
     durations = [
         saved_durations[i] if record and i < len(saved_durations) else None
@@ -1164,6 +1190,7 @@ def translate_queue_stream(
                 )
                 continue
             statuses[index] = "翻译中"
+            state["last_review_pages"] = []
             current = translate_file_stream(
                 file_type,
                 file,
@@ -1197,7 +1224,8 @@ def translate_queue_stream(
                     if not all(Path(path).is_file() for path in paths):
                         raise gr.Error("译文文件未保存完整，队列已停止。")
                     records[index] = paths
-                    statuses[index] = "已完成"
+                    reviews[index] = state["last_review_pages"]
+                    statuses[index] = "已完成（需复核）" if reviews[index] else "已完成"
                     durations[index] = state.get("last_elapsed_seconds")
                     completed = True
                 values[7] = f"**文件 {index + 1}/{len(files)}** · {values[7]}"
@@ -1214,11 +1242,17 @@ def translate_queue_stream(
                 "**队列已停止** · 已完成的文件仍可下载；再次翻译可继续。"
             )
         else:
+            flagged = sum(bool(pages) for pages in reviews)
+            note = (
+                f" · {flagged} 个文件含保留原文的段落或扫描页，请查看翻译日志"
+                if flagged
+                else ""
+            )
             yield status_update(
-                f"**队列翻译完成** · 已完成 {len(files)}/{len(files)} 个 PDF · 本次队列用时 {_duration(time.monotonic()-queue_started)}"
+                f"**队列翻译完成** · 已完成 {len(files)}/{len(files)} 个 PDF · 本次队列用时 {_duration(time.monotonic()-queue_started)}{note}"
             )
     except Exception as error:
-        if statuses[index] != "已完成":
+        if not records[index]:
             statuses[index] = "已停止" if cancelled.is_set() else "失败"
         message = "队列已停止" if cancelled.is_set() else f"队列已暂停：{error}"
         yield status_update(f"**{message}** · 已完成的文件仍可下载；再次翻译可继续。")

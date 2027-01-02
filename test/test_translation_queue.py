@@ -119,6 +119,24 @@ def test_reused_queue_clears_previous_partial_page_overlays(ui):
     assert all(value[6] == {"value": {}, "visible": True} for value in reused)
 
 
+def test_queue_reuse_keeps_review_status_only_on_affected_files(ui):
+    normal = ui["translate_file_stream"]
+
+    def recovered(*args):
+        if args[1] == ui["files"][1]:
+            ui["state"]["last_review_pages"] = [3]
+        yield from normal(*args)
+
+    ui["translate_file_stream"] = recovered
+    for _ in range(2):
+        final = list(stream(ui))[-1]
+        assert "1 个文件含保留原文的段落" in final[7]
+        assert final[10].count("已完成（需复核）") == 1
+        assert "3/3" in final[10]
+        assert ui["state"]["queue_review_pages"] == [[], [3], []]
+    assert ui["calls"] == ui["files"]
+
+
 def test_failure_preserves_completed_files_and_retry_starts_at_failed_file(ui):
     normal = ui["translate_file_stream"]
 

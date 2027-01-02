@@ -26,6 +26,7 @@ from pdf2zh.converter import (
 )
 from pdf2zh.source_font import (
     repair_embedded_cff_encoding,
+    repair_letterlike_aliases,
     repair_stix_replacement_mapping,
 )
 from test_italic_translation import FakeItalicChar, fake_run, paragraph
@@ -54,6 +55,53 @@ def _stix_font_spec(name="ABCDEF+STIXNonUnicode-Regular"):
             b"endbfchar\nendcmap\n",
         ),
     }
+
+
+@pytest.mark.parametrize(
+    "mode", ["ordinary", "width", "sparse", "cid", "name", "matrix", "genuine"]
+)
+def test_script_letter_requires_corroborating_ascii_encoding(mode):
+    # The same Unicode value can describe a real script glyph in another
+    # slot. Only an explicitly encoded matching Latin letter can change.
+    mapping = {n: chr(n) for n in range(65, 91)}
+    encoding = dict(mapping)
+    mapping[82] = mapping[29] = "ℛ"
+    if mode == "sparse":
+        mapping = {82: "ℛ", 29: "ℛ"}
+    if mode == "genuine":
+        encoding[82] = "ℛ"
+    font = SimpleNamespace(
+        unicode_map=SimpleNamespace(cid2unichr=mapping),
+        cid2unicode=encoding,
+        widths={82: 609},
+    )
+
+    class Outline:
+        width = 628 if mode == "width" else 609
+
+        def draw(self, pen):
+            pen.moveTo((0, 0))
+            pen.lineTo((4, 7))
+            pen.closePath()
+
+    face = SimpleNamespace(
+        rawDict={"ROS": 1} if mode == "cid" else {},
+        FontMatrix=[0.002 if mode == "matrix" else 0.001, 0, 0, 0.001, 0, 0],
+        CharStrings={"Rscript" if mode == "name" else "R": Outline()},
+    )
+    spec = {
+        "Subtype": LIT("Type1"),
+        "Encoding": LIT("WinAnsiEncoding"),
+        "FontDescriptor": {"FontFile3": PDFStream({"Subtype": LIT("Type1C")}, b"cff")},
+    }
+    with patch("pdf2zh.source_font.CFFFontSet") as cff:
+        cff.return_value.fontNames = ["Publisher"]
+        cff.return_value.__getitem__.return_value = face
+        repair_letterlike_aliases(font, spec)
+        repair_letterlike_aliases(font, spec)
+        assert cff.call_count <= 1
+    assert mapping[29] == "ℛ"
+    assert mapping[82] == ("R" if mode == "ordinary" else "ℛ")
 
 
 def test_stix_broken_tounicode_recovers_known_dash_without_changing_source_glyph():
